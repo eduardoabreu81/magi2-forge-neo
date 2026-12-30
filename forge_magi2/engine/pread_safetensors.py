@@ -23,11 +23,14 @@ import sys
 import threading
 import warnings
 import weakref
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 import numpy as np
 import torch
+
+DirectRead = Callable[[Path, int, memoryview], int | None]
 
 _WIN_GENERIC_READ = 0x80000000
 _WIN_FILE_SHARE_READ = 0x00000001
@@ -267,6 +270,23 @@ class _WinPinnedOwner:
         )
 
 
+FILL_FIRST = False
+_POPULATE_WRITE = 23  # madvise, Linux 5.14 and newer
+_TOUCH_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="magi2-touch")
+
+
+def _touch_pages(libc, ptr: int, size: int) -> None:
+    """Has the system create the pages of new memory, in several threads. Locking them afterwards is quick, while locking
+    memory without pages creates them in one thread (8 GB: 1.1 s against 4.7 s). An older system refuses: nothing is lost."""
+    part = max(64 << 20, -(-size // 8 // _ALIGN) * _ALIGN)
+    jobs = [
+        _TOUCH_POOL.submit(libc.madvise, ctypes.c_void_p(ptr + at), ctypes.c_size_t(min(part, size - at)), ctypes.c_int(_POPULATE_WRITE))
+        for at in range(0, size, part)
+    ]
+    for job in jobs:
+        job.result()
+
+
 def _alloc_exact_pinned_u8(nbytes: int, pin_memory: bool = True) -> torch.Tensor:
     """Allocate exact-size page-aligned pinned uint8 buffer without PyTorch 2.x power-of-2 bloat."""
     global _EXACT_PIN_WARNED
@@ -287,6 +307,8 @@ def _alloc_exact_pinned_u8(nbytes: int, pin_memory: bool = True) -> torch.Tensor
                 )
                 if ptr and ptr != _MMAP_MAP_FAILED:
                     ptr_int = int(ptr)
+                    if FILL_FIRST:
+                        _touch_pages(libc, ptr_int, alloc_bytes)
                     torch.cuda.current_device()
                     err = int(cudart.cudaHostRegister(ctypes.c_void_p(ptr_int), ctypes.c_size_t(alloc_bytes), 0))
                     if err == 0:
@@ -369,6 +391,23 @@ def _get_direct_pool() -> ThreadPoolExecutor:
     return _DIRECT_POOL
 
 
+def _run_direct_jobs(jobs) -> None:
+    if len(jobs) == 1:
+        jobs[0]()
+    elif jobs:
+        pool = _get_direct_pool()
+        futures = []
+        try:
+            for job in jobs:
+                futures.append(pool.submit(job))
+            for future in futures:
+                future.result()
+        except BaseException:
+            # Keep the destination alive until every writer has exited.
+            wait(futures)
+            raise
+
+
 class AlignedPinnedBuffer:
     """Reusable 4096-byte-aligned pinned CPU buffer for zero-copy ``O_DIRECT`` -> CUDA DMA."""
 
@@ -404,9 +443,64 @@ class AlignedPinnedBuffer:
         self.capacity = 0
 
 
+class DirectFile:
+    """A file read without the page cache of the system, by several threads at once. Offsets, sizes and the memory must
+    be aligned to 4096 bytes. ``OSError`` where the system or the disk cannot do it."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = str(path)
+        self._fd = -1
+        self._k32 = None
+        if hasattr(os, "O_DIRECT") and hasattr(os, "preadv"):
+            self._fd = os.open(self.path, os.O_RDONLY | os.O_DIRECT)
+            return
+        self._k32 = _load_win_kernel32()
+        if self._k32 is None:
+            raise OSError("no direct reads on this system")
+        # Windows runs the reads on one handle one after the other, so every thread has its own.
+        self._own = threading.local()
+        self._handles: list[int] = []
+        self._lock = threading.Lock()
+        self._handle()
+
+    def _handle(self) -> int:
+        h = getattr(self._own, "handle", None)
+        if h is None:
+            h = self._k32.CreateFileW(self.path, _WIN_GENERIC_READ, _WIN_FILE_SHARE_READ | _WIN_FILE_SHARE_WRITE, None,
+                                      _WIN_OPEN_EXISTING, _WIN_FILE_FLAG_NO_BUFFERING | _WIN_FILE_FLAG_RANDOM_ACCESS, None)
+            if not h or h == _WIN_INVALID_HANDLE:
+                raise OSError(f"CreateFileW(FILE_FLAG_NO_BUFFERING) failed for {self.path}")
+            self._own.handle = h
+            with self._lock:
+                self._handles.append(h)
+        return h
+
+    def read_into(self, view: memoryview, offset: int) -> int:
+        """Fill ``view`` from ``offset``. Returns the bytes read, fewer only at the end of the file."""
+        if self._k32 is None:
+            return os.preadv(self._fd, [view], offset)
+        h, got = ctypes.c_void_p(self._handle()), ctypes.c_uint32(0)
+        into = ctypes.addressof(ctypes.c_char.from_buffer(view))
+        if not self._k32.SetFilePointerEx(h, ctypes.c_int64(offset), None, 0) or not self._k32.ReadFile(
+                h, ctypes.c_void_p(into), ctypes.c_uint32(len(view)), ctypes.byref(got), None):
+            raise OSError(f"ReadFile failed in {self.path} at {offset}: error {ctypes.get_last_error()}")
+        return got.value
+
+    def close(self) -> None:
+        if self._fd >= 0:
+            os.close(self._fd)
+            self._fd = -1
+        if self._k32 is not None:
+            with self._lock:
+                for h in self._handles:
+                    self._k32.CloseHandle(ctypes.c_void_p(h))
+                self._handles.clear()
+
+
 class _SingleSafetensors:
-    def __init__(self, path: Path, direct_io: bool = True) -> None:
+    def __init__(self, path: Path, direct_io: bool = True, *, direct_read: DirectRead | None = None) -> None:
         self.path = path
+        self._direct_read = direct_read
         self._fd = os.open(str(self.path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
         self._direct_fd = -1
         self._win_direct = False
@@ -573,13 +667,7 @@ class _SingleSafetensors:
         aligned_buf: AlignedPinnedBuffer,
     ) -> torch.Tensor:
         out, jobs = self._prepare_direct_job(offset, nbytes, dtype, elem_size, shape, aligned_buf)
-        if len(jobs) == 1:
-            jobs[0]()
-        else:
-            pool = _get_direct_pool()
-            futs = [pool.submit(fn) for fn in jobs]
-            for fut in futs:
-                fut.result()
+        _run_direct_jobs(jobs)
         return out()
 
     def _prepare_direct_job(
@@ -643,7 +731,20 @@ class _SingleSafetensors:
                     if n < max_valid:
                         raise RuntimeError(f"Short O_DIRECT read in {self.path} at {file_off}: got {n}, expected >= {max_valid}")
 
-            jobs.append(_worker)
+            # Let the native worker handle the padded tail crossing EOF.
+            if self._direct_read is not None and aligned_start + e <= fsize:
+                def _routed(offset=aligned_start + s, dst=mv[s:e], fallback=_worker) -> None:
+                    n = self._direct_read(self.path, offset, dst)
+                    if n is None:
+                        fallback()
+                    elif type(n) is not int or n != len(dst):
+                        raise RuntimeError(
+                            f"Invalid direct read in {self.path} at {offset}: got {n!r}, expected {len(dst)}"
+                        )
+
+                jobs.append(_routed)
+            else:
+                jobs.append(_worker)
             pos = end
 
         def _finalize() -> torch.Tensor:
@@ -773,13 +874,7 @@ class _SingleSafetensors:
                     return self._read_region(offset, nbytes, dtype, elem_size, out_shape, "cpu")
                 finalizers[idx] = _small
 
-        if len(jobs) == 1:
-            jobs[0]()
-        elif jobs:
-            pool = _get_direct_pool()
-            futs = [pool.submit(fn) for fn in jobs]
-            for fut in futs:
-                fut.result()
+        _run_direct_jobs(jobs)
 
         return [fin() for fin in finalizers]
 
@@ -789,11 +884,20 @@ class _SingleSafetensors:
 
 
 class PreadSafetensors:
-    """Unified zero-copy reader for either a single ``.safetensors`` file or a sharded directory."""
+    """Unified zero-copy reader for either a single ``.safetensors`` file or a sharded directory.
 
-    def __init__(self, path: str | Path, direct_io: bool = True) -> None:
+    Optional direct_read(path, offset, dst) can serve aligned chunks from
+    another drive. Offsets are absolute bytes in the individual shard.
+    Return None for the normal read, or fill dst synchronously with exactly
+    the original bytes and return len(dst). Never retain dst. The callback
+    runs concurrently on the existing I/O pool and must be thread-safe.
+    Buffered reads and alignment padding beyond EOF use the original path.
+    """
+
+    def __init__(self, path: str | Path, direct_io: bool = True, *, direct_read: DirectRead | None = None) -> None:
         self.path = Path(path)
         self.direct_io = bool(direct_io)
+        self._direct_read = direct_read
         self._shards: dict[str, _SingleSafetensors] = {}
         self._weight_map: dict[str, str] = {}
         self._keys: list[str] = []
@@ -823,7 +927,7 @@ class PreadSafetensors:
             self._weight_map = wmap
             self._keys = list(wmap.keys())
         else:
-            self._single = _SingleSafetensors(self.path, direct_io=self.direct_io)
+            self._single = _SingleSafetensors(self.path, direct_io=self.direct_io, direct_read=direct_read)
             self.metadata = self._single.metadata
             self._header_cache = self._single.header
             self._keys = list(self._single.header.keys())
@@ -848,7 +952,9 @@ class PreadSafetensors:
             with self._open_lock:
                 shard = self._shards.get(fname)
                 if shard is None:
-                    shard = _SingleSafetensors(self._shard_dir / fname, direct_io=self.direct_io)
+                    shard = _SingleSafetensors(
+                        self._shard_dir / fname, direct_io=self.direct_io, direct_read=self._direct_read
+                    )
                     self._shards[fname] = shard
         return shard
 

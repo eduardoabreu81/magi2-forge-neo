@@ -35,8 +35,10 @@ PROMPTS = [
 ]
 
 
-def text_feature(folder: Path) -> torch.Tensor:
-    """hidden_states[-3] of the prompt's tokens from transformers' own Qwen3.5, with the node's weight unpacking."""
+def text_features(folder: Path) -> dict[str, torch.Tensor]:
+    """hidden_states[-3] of the prompt's tokens from transformers' own Qwen3.5, with the node's weight unpacking: inside
+    the message the model reads, and alone as the refiner reads it. Alone, these random weights turn the rounding of bf16
+    into 10%, so that one is computed in float32."""
     from backend.native.text_encoder import RULES, USER_PROMPT_LABEL
     from backend.w4a8_ops import dequant_w4a8
     from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
@@ -60,13 +62,37 @@ def text_feature(folder: Path) -> torch.Tensor:
     model = Qwen3_5TextModel(config).eval()
     result = model.load_state_dict(state, strict=False)
     assert not result.missing_keys and not result.unexpected_keys, result
-    model.to(torch.bfloat16)
     head = tiny.fake_ids(f"<|im_start|>user\n{RULES}{USER_PROMPT_LABEL}") + tiny.fake_ids("\n")
-    ids = head + tiny.fake_ids(tiny.PROMPT) + tiny.fake_ids("<|im_end|>\n")
-    with torch.inference_mode():
-        hidden = model(input_ids=torch.tensor([ids]), use_cache=False, output_hidden_states=True).hidden_states
-    assert len(hidden) == tiny.QWEN_LAYERS + 1
-    return hidden[-3][0, len(head):].clone()
+    found = {}
+    for name, start, ids, dtype in (("plain_feature", 0, tiny.fake_ids(tiny.PROMPT), torch.float32),
+                                    ("text_feature", len(head), head + tiny.fake_ids(tiny.PROMPT) + tiny.fake_ids("<|im_end|>\n"), torch.bfloat16)):
+        with torch.inference_mode():
+            hidden = model.to(dtype)(input_ids=torch.tensor([ids]), use_cache=False, output_hidden_states=True).hidden_states
+        assert len(hidden) == tiny.QWEN_LAYERS + 1
+        found[name] = hidden[-3][0, start:].clone()
+    return found
+
+
+def plain_ids(ids, prompt: str) -> list[int]:
+    """What the node gives its model for the refiner's prompt."""
+    from backend.qwen_w4a8 import W4A8JointTextEncoder
+
+    seen = []
+
+    class Stop(Exception):
+        pass
+
+    def embed(tokens):
+        seen.extend(tokens[0].tolist())
+        raise Stop
+
+    node = types.SimpleNamespace(device="cpu", processor=types.SimpleNamespace(tokenizer=lambda text, add_special_tokens: {"input_ids": ids(text)}),
+                                 model=types.SimpleNamespace(language_model=types.SimpleNamespace(embed_tokens=embed)))
+    try:
+        W4A8JointTextEncoder.encode_plain(node, prompt)
+    except (Stop, ValueError):  # ValueError: an empty prompt
+        pass
+    return seen
 
 
 def token_ids() -> list[dict]:
@@ -93,7 +119,8 @@ def token_ids() -> list[dict]:
         label = ids(USER_PROMPT_LABEL)
         start = next(i for i in range(len(whole)) if whole[i:i + len(label)] == label) + len(label)
         end = max(i for i in range(start, len(whole)) if whole[i] == tokenizer.token_to_id("<|im_end|>"))
-        cases.append({"prompt": prompt, "ids": whole[:start] + ids("\n") + ids(prompt) + whole[end:], "start": start + len(ids("\n"))})
+        cases.append({"prompt": prompt, "ids": whole[:start] + ids("\n") + ids(prompt) + whole[end:], "start": start + len(ids("\n")),
+                      "plain": plain_ids(ids, prompt)})
     return cases
 
 
@@ -102,7 +129,7 @@ def main() -> None:
     torch.set_num_threads(4)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         out = tiny.run("backend", Path(folder))
-        out["text_feature"] = text_feature(Path(folder))
+        out |= text_features(Path(folder))
     save_file(out, str(FIXTURES / "reference.safetensors"))
     (FIXTURES / "token_ids.json").write_text(json.dumps(token_ids()) + "\n", encoding="utf-8", newline="\n")
     for name, value in out.items():

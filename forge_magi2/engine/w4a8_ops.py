@@ -13,9 +13,12 @@ from typing import Callable
 import torch
 from torch import Tensor
 
+from . import expert_kernels, int8_experts, kept_ram, stream_kernels
 from .attention import _tell_once, last_layer, without_flash
+
 from .card_memory import tidy
 from .head_stream import HeadStream
+from .kitchen import function as kitchen
 from .pread_safetensors import _DTYPE_MAP, AlignedPinnedBuffer, PreadSafetensors, alloc_exact_pinned
 
 try:
@@ -39,6 +42,8 @@ def chunked_hyper_post(
 
     ``reuse``: write the result over ``s``. Each row depends only on itself, and a long video saves a block of GBs."""
     t_len = s.shape[0]
+    if stream_kernels.usable(s, out, h_post, h_res):
+        return stream_kernels.post(s, out, h_post, h_res, reuse=reuse and not torch.is_grad_enabled())
     if t_len <= chunk and s.device == out.device:
         spread = torch.einsum("tn,tc->tnc", h_post.float(), out.float())
         return (torch.einsum("tij,tjc->tic", h_res.float(), s.float()) + spread).to(s.dtype)
@@ -59,6 +64,9 @@ def chunked_hyper_pre(self, s: Tensor, ctx, chunk: int = 4096) -> tuple[Tensor, 
     sizes = list(ctx.sizes)
     num_mod = len(sizes)
     dev = self.bias.device
+    if s.device == dev and n == stream_kernels.N and stream_kernels.usable(s):
+        weight = self.proj.weight.view(self.proj.num_modality, -1, n * c)
+        return stream_kernels.pre(s, weight, self.bias, sizes, self.SINKHORN_ITERS)
     h_post = s.new_empty(t_len, n, device=dev)
     h_res = s.new_empty(t_len, n, n, device=dev)
     mixed = s.new_empty(t_len, c, device=dev)
@@ -924,6 +932,13 @@ def hadamard(size: int, device: torch.device) -> Tensor:
 def rotate_groups(x: Tensor, size: int) -> Tensor:
     if not size:
         return x
+    if size == 256 and x.is_cuda and x.dtype == torch.bfloat16 and x.shape[-1] % 256 == 0 and x.numel() >= 524288:
+        try:
+            from .entropack_kernels import fast_convrot_256
+
+            return fast_convrot_256(x)
+        except Exception:
+            pass
     grouped = x.reshape(*x.shape[:-1], x.shape[-1] // size, size)
     h = hadamard(size, x.device)
     if h.dtype != x.dtype:
@@ -980,10 +995,9 @@ def dequant_w4a8(
     total_rows = q_flat.shape[0]
 
     if bits == 4 and q_flat.is_cuda:
-        import comfy_kitchen as ck
 
         cb = codebook.to(device=q_flat.device, dtype=torch.float32) if codebook is not None else None
-        out = ck.dequantize_w4a8_int8_weight(
+        out = kitchen("dequantize_w4a8_int8_weight", q_flat.device)(
             q_flat, sr_flat, sc_flat, codebook=cb,
             group_size=group_size, convrot_groupsize=convrot_groupsize, output_dtype=out_dtype,
         )
@@ -1081,6 +1095,12 @@ def _tensor_bytes(t: Tensor | None) -> int:
 
 
 def _mem_available_bytes() -> int | None:
+    """Free RAM, counting the experts kept from the last video: this one takes them over."""
+    free = _really_free_bytes()
+    return None if free is None else free + kept_ram.held()
+
+
+def _really_free_bytes() -> int | None:
     avail: int | None = None
     try:
         with open("/proc/meminfo", "r", encoding="utf-8") as f:
@@ -1144,6 +1164,15 @@ def _mem_available_bytes() -> int | None:
         except (OSError, ValueError):
             pass
     return avail
+
+
+LOCK_RAM = False
+
+
+def may_lock_ram() -> bool:
+    """Whether to page-lock the weights in RAM (MAGI2_LOCK_RAM=1). Later steps are a little faster, but locking 100 GB
+    takes half a minute in the first one, and Windows and WSL allow only a part of the RAM."""
+    return LOCK_RAM or os.environ.get("MAGI2_LOCK_RAM", "0") == "1"
 
 
 def _can_use_triton(device: torch.device) -> bool:
@@ -1221,6 +1250,8 @@ class StreamingMagi2Wrapper:
         self.model = model
         self.direct_io = bool(direct_io)
         self.reader = PreadSafetensors(safetensors_path, direct_io=self.direct_io)
+        self._model_name = str(safetensors_path)
+        kept_ram.drop(all_but=self._model_name)
         self.device = device
         self.ram_cache_bytes = int(max(0.0, ram_cache_gb) * (1024**3))
         self.vram_cache_bytes = int(max(0.0, vram_cache_gb) * (1024**3))
@@ -1239,7 +1270,7 @@ class StreamingMagi2Wrapper:
         self._capture_moe_this_step = False
         self._moe_out_cache: dict[int, Tensor] = {}
         self._moe_out_cache_batch: dict[int, list[Tensor]] = {}
-        self._lora_map: dict[str, list[tuple[Tensor, Tensor, float]]] = {}
+        self._lora_map: dict[str, list[tuple[Tensor, Tensor, float, int, int]]] = {}
         if loras:
             from .lora import load_lora_entries
 
@@ -1295,6 +1326,9 @@ class StreamingMagi2Wrapper:
         self._layer_moe_ram_bytes = 0
         self._layer_non_moe_cache: dict[int, dict[str, Tensor]] = {}
         self._layer_non_moe_cache_bytes = 0
+        self._dense_on_card: set[int] = set()  # layers of _layer_non_moe_cache that are on the card
+        self._dense_on_card_bytes = 0
+        self._dense_total: int | None = None
         self._copy_stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
         self._slot_events: list[torch.cuda.Event | None] = (
             [torch.cuda.Event(), torch.cuda.Event(), torch.cuda.Event()] if device.type == "cuda" else [None, None, None]
@@ -1321,6 +1355,7 @@ class StreamingMagi2Wrapper:
         self._first_step_done = False
         # From the second step on it is known which layers stay in memory: a thread then loads the others ahead.
         self._heads: HeadStream | None = None
+        self._codebooks: dict[int, tuple[Tensor | None, Tensor | None]] = {}
         self._small_card = device.type != "cuda" or torch.cuda.get_device_properties(device).total_memory < 20 * 1024**3
         if (
             self.prefetch
@@ -1330,6 +1365,7 @@ class StreamingMagi2Wrapper:
             and os.environ.get("MAGI2_HEAD_STREAM", "1") != "0"
         ):
             self._heads = HeadStream(device, self._copy_stream, self._describe_head, self._fill_head, slots=3 if self._small_card else 5)
+            self._few_slots = self._heads.count
 
         # First-Block Residual Caching state (kept on CPU -> 0.00 GiB extra VRAM!)
         moe_indices = [i for i, lyr in enumerate(self.model.block.layers) if hasattr(lyr.mlp, "moe_mlp")]
@@ -1375,9 +1411,57 @@ class StreamingMagi2Wrapper:
         if self._prog_reader is not None:
             self._prog_reader._gpu_budget = self.vram_cache_bytes
 
+    _LAYER_SLOTS = 18  # a layer has 16 heads
+    _few_slots = 0
+
+    def _dense_bytes(self, layer_idx: int) -> int:
+        """Bytes of a layer without its experts."""
+        experts = tuple(f"block.layers.{layer_idx}.mlp.moe_mlp.{bank}." for bank in ("W_gate_up", "W_down"))
+        spans = (self.reader.tensor_info(k)["data_offsets"] for k in self._layer_keys.get(layer_idx, ())
+                 if not k.startswith(experts) and not k.endswith(".comfy_quant"))
+        return sum(end - start for start, end in spans)
+
+    def _expert_card_bytes(self) -> int:
+        """Card memory for experts. The other weights go first: they are few, and every layer waits for them."""
+        if self._prog_reader is not None or self.device.type != "cuda" or self.vram_cache_bytes <= 0:
+            return self.vram_cache_bytes
+        if self._dense_total is None:
+            self._dense_total = sum(self._dense_bytes(i) for i in range(len(self.model.block.layers)))
+        return max(0, self.vram_cache_bytes - self._dense_total - self._more_slots() * self._head_bytes())
+
+    def _head_bytes(self) -> int:
+        first = next((i for i, layer in enumerate(self.model.block.layers) if hasattr(layer.mlp, "moe_mlp")), None)
+        if first is None:
+            return 0
+        return sum(torch.Size(shape).numel() * torch.empty(0, dtype=dtype).element_size() for _, shape, dtype in self._describe_head((first, 0)))
+
+    def _more_slots(self) -> int:
+        """Heads that may wait on the card beyond the usual few. With a whole layer waiting, the copies go on during
+        the attention instead of stopping when the few places are full."""
+        if self._heads is None or self._dense_total is None:
+            return 0
+        room = self.vram_cache_bytes - self._dense_total
+        return min(self._LAYER_SLOTS - self._few_slots, max(0, room // max(1, self._head_bytes())))
+
+    def _keep_dense_on_card(self, layer_idx: int, data: dict[str, Tensor]) -> dict[str, Tensor] | None:
+        size = sum(_tensor_bytes(v) for v in data.values())
+        if self._prog_reader is not None or self.device.type != "cuda":
+            return None
+        if self._dense_on_card_bytes + self._layer_moe_vram_bytes + size > self.vram_cache_bytes:
+            return None
+        kept = {k: v.to(self.device) for k, v in data.items()}
+        self._layer_non_moe_cache[layer_idx] = kept
+        self._dense_on_card.add(layer_idx)
+        self._dense_on_card_bytes += size
+        return kept
+
     def free_card(self) -> None:
-        """After an out of memory error: no expert weights stay on the card any more."""
+        """After an out of memory error: no weights stay on the card any more."""
         self._drain_prefetches()
+        for i in self._dense_on_card:
+            self._layer_non_moe_cache.pop(i, None)
+        self._dense_on_card.clear()
+        self._dense_on_card_bytes = 0
         self._layer_moe_vram.clear()
         self._layer_moe_vram_bytes = 0
         self.set_vram_cache_gb(0.0)
@@ -1427,11 +1511,15 @@ class StreamingMagi2Wrapper:
                 abuf.release()
         self._direct_stage.clear()
         self._layer_moe_vram.clear()
+        kept_ram.put(self._model_name, self._layer_moe_ram)
         self._layer_moe_ram.clear()
         self._layer_non_moe_cache.clear()
         self._layer_moe_vram_bytes = 0
         self._layer_moe_ram_bytes = 0
         self._layer_non_moe_cache_bytes = 0
+        self._dense_on_card: set[int] = set()  # layers of _layer_non_moe_cache that are on the card
+        self._dense_on_card_bytes = 0
+        self._dense_total: int | None = None
         self._orig_linear_forwards.clear()
         self._orig_mlp_forwards.clear()
         self._cur_h2_cpu = None
@@ -1455,9 +1543,11 @@ class StreamingMagi2Wrapper:
         return self._step_idx >= max(0, self.total_steps - self.prog_full_tail_steps)
 
     def _read_moe_pack(
-        self, gu_prefix: str, dn_prefix: str, is_prog: bool = False, is_e8p: bool = False, is_qtip: bool = False
+        self, gu_prefix: str, dn_prefix: str, is_prog: bool = False, is_e8p: bool = False, is_qtip: bool = False,
+        lock: bool = False,
     ) -> dict[str, Tensor | None]:
-        read_big = self.reader.read_tensor_direct if self.reader.has_direct_io else (lambda n: self.reader.read_tensor(n, "cpu"))
+        """``lock``: into page-locked RAM, which the card reads by itself."""
+        read_big = (lambda n: self.reader.read_tensor_direct(n, AlignedPinnedBuffer(pin_memory=True))) if lock and self.reader.has_direct_io else self.reader.read_tensor_direct if self.reader.has_direct_io else (lambda n: self.reader.read_tensor(n, "cpu"))
         if is_e8p:
             return {
                 "gu_q": read_big(f"{gu_prefix}.weight_idx"),
@@ -1591,6 +1681,12 @@ class StreamingMagi2Wrapper:
             return stage
         return {k: self.reader.read_slice0_range(tname, e0, e1, device="cpu") for k, tname in keys.items()}
 
+    def _codebooks_on_card(self, layer_idx: int, read) -> tuple[Tensor | None, Tensor | None]:
+        """A few KB per layer, kept: a small copy would wait behind the large ones of the next heads."""
+        if layer_idx not in self._codebooks:
+            self._codebooks[layer_idx] = tuple(t.to(self.device, dtype=torch.float32) if t is not None else None for t in read())
+        return self._codebooks[layer_idx]
+
     def _get_layer_moe_source(
         self, layer_idx: int, gu_prefix: str, dn_prefix: str
     ) -> tuple[dict[str, Tensor | None] | None, Tensor | None, Tensor | None]:
@@ -1600,19 +1696,16 @@ class StreamingMagi2Wrapper:
             return p, p["gu_cb"], p["dn_cb"]
         if layer_idx in self._layer_moe_ram:
             p = self._layer_moe_ram[layer_idx]
-            gu_cb = p["gu_cb"].to(self.device, dtype=torch.float32) if p["gu_cb"] is not None else None
-            dn_cb = p["dn_cb"].to(self.device, dtype=torch.float32) if p["dn_cb"] is not None else None
-            return p, gu_cb, dn_cb
+            return p, *self._codebooks_on_card(layer_idx, lambda: (p["gu_cb"], p["dn_cb"]))
 
         # Check if layer fits in VRAM cache or RAM cache; otherwise stream per-head directly from disk!
         is_e8p = f"{gu_prefix}.weight_idx" in self.reader and f"{dn_prefix}.weight_idx" in self.reader
         is_qtip = (not is_e8p) and f"{gu_prefix}.weight_codebook_qtip" in self.reader and f"{dn_prefix}.weight_codebook_qtip" in self.reader
         is_prog = (not is_e8p) and (not is_qtip) and f"{gu_prefix}.weight_b2" in self.reader and f"{dn_prefix}.weight_b2" in self.reader
         cb_sfx = "weight_codebook_e8p" if is_e8p else ("weight_codebook_qtip" if is_qtip else ("weight_codebook_b2" if is_prog else "weight_codebook"))
-        gu_cb_cpu = self.reader.read_tensor(f"{gu_prefix}.{cb_sfx}", "cpu") if f"{gu_prefix}.{cb_sfx}" in self.reader else None
-        dn_cb_cpu = self.reader.read_tensor(f"{dn_prefix}.{cb_sfx}", "cpu") if f"{dn_prefix}.{cb_sfx}" in self.reader else None
-        gu_cb = gu_cb_cpu.to(self.device, dtype=torch.float32) if gu_cb_cpu is not None else None
-        dn_cb = dn_cb_cpu.to(self.device, dtype=torch.float32) if dn_cb_cpu is not None else None
+        gu_cb, dn_cb = self._codebooks_on_card(layer_idx, lambda: tuple(
+            self.reader.read_tensor(f"{p}.{cb_sfx}", "cpu") if f"{p}.{cb_sfx}" in self.reader else None for p in (gu_prefix, dn_prefix)
+        ))
 
         if self._heads is not None and self._heads.active:  # the thread is already reading this layer
             return None, gu_cb, dn_cb
@@ -1632,14 +1725,15 @@ class StreamingMagi2Wrapper:
                     b0, b1 = self.reader.tensor_info(k)["data_offsets"]
                     est_bytes += b1 - b0
 
-        can_vram = want_vram and (self._layer_moe_vram_bytes + est_bytes <= self.vram_cache_bytes)
+        can_vram = want_vram and (self._layer_moe_vram_bytes + est_bytes <= self._expert_card_bytes())
         can_ram = want_ram and (self._layer_moe_ram_bytes + self._layer_non_moe_cache_bytes + est_bytes <= self.ram_cache_bytes)
         if not can_vram and not can_ram:
             return None, gu_cb, dn_cb
 
-        pack = self._read_moe_pack(gu_prefix, dn_prefix, is_prog=is_prog, is_e8p=is_e8p, is_qtip=is_qtip)
+        pack = kept_ram.take(self._model_name, layer_idx) if can_ram and not can_vram else None
+        pack = pack or self._read_moe_pack(gu_prefix, dn_prefix, is_prog=is_prog, is_e8p=is_e8p, is_qtip=is_qtip, lock=can_ram and not can_vram and may_lock_ram())
         item_bytes = sum(_tensor_bytes(v) for v in pack.values())
-        if can_vram and self._layer_moe_vram_bytes + item_bytes <= self.vram_cache_bytes:
+        if can_vram and self._layer_moe_vram_bytes + item_bytes <= self._expert_card_bytes():
             gpu_pack = {
                 k: (v.to(self.device, dtype=torch.float32 if k.endswith("_cb") else v.dtype) if v is not None else None)
                 for k, v in pack.items()
@@ -1774,6 +1868,10 @@ class StreamingMagi2Wrapper:
                 self._next_non_moe_idx = None
             data = self._read_non_moe_dict(layer_idx)
 
+        kept = self._keep_dense_on_card(layer_idx, data)
+        if kept is not None:
+            return kept
+
         # Prioritize MoE layers (6.82 GiB each, saves ~2.3s/step) over MoE non-MoE weights (OS page cache handles those).
         # Always cache the 4 tiny dense layers (1.75 GiB total) + cache MoE non-MoE only when RAM budget >= 160 GiB.
         should_cache_non_moe = (
@@ -1818,6 +1916,9 @@ class StreamingMagi2Wrapper:
             return {d[0]: t for d, t in zip(described, read)}
         out = {}
         for n, (name, shape, dtype) in zip(names, described):
+            if pack is not None and pack[name].is_pinned():  # the card reads it from there: no second copy in RAM
+                out[name] = pack[name][first:last]
+                continue
             size = torch.Size(shape).numel() * torch.empty(0, dtype=dtype).element_size()
             dst = buffers[name].ensure(size)[:size].view(dtype).view(shape)
             if pack is not None:
@@ -1842,6 +1943,7 @@ class StreamingMagi2Wrapper:
                 return
             moe = layer.mlp.moe_mlp
             tasks += [(i, h) for h in range(moe.local_heads) if moe.head_start + h < moe.num_heads]
+        self._heads.count = max(self._heads.count, self._few_slots + self._more_slots())
         self._heads.start(tasks)
 
     def _prefetch_next_non_moe(self, next_idx: int) -> None:
@@ -1877,7 +1979,7 @@ class StreamingMagi2Wrapper:
                 if k in self.reader:
                     b0, b1 = self.reader.tensor_info(k)["data_offsets"]
                     est_bytes += b1 - b0
-        if (self.vram_cache_bytes > 0 and self._layer_moe_vram_bytes + est_bytes <= self.vram_cache_bytes) or (
+        if (self.vram_cache_bytes > 0 and self._layer_moe_vram_bytes + est_bytes <= self._expert_card_bytes()) or (
             self.ram_cache_bytes > 0 and self._layer_moe_ram_bytes + self._layer_non_moe_cache_bytes + est_bytes <= self.ram_cache_bytes
         ):
             return
@@ -1892,7 +1994,6 @@ class StreamingMagi2Wrapper:
         self._next_head0_fut = self._io_pool.submit(_job)
 
     def _load_layer(self, layer_idx: int) -> None:
-        import comfy_kitchen as ck
 
         layer = self.model.block.layers[layer_idx]
         last_layer.set(layer_idx == len(self.model.block.layers) - 1)
@@ -1907,14 +2008,17 @@ class StreamingMagi2Wrapper:
         def _attach_lora(prefix_: str, local_prefix_: str) -> None:
             if not self._lora_map or prefix_ not in self._lora_map or prefix_ in lora_attached:
                 return
-            from .lora import apply_lora_delta
+            from .lora import active, apply_lora_delta
 
+            now_ = active(self._lora_map[prefix_], self._step_idx)
+            if not now_:
+                return
             mod_ = layer.get_submodule(local_prefix_)
             key_fwd_ = (layer_idx, local_prefix_)
             if key_fwd_ not in self._orig_linear_forwards:
                 self._orig_linear_forwards[key_fwd_] = mod_.forward
             base_fn_ = mod_.forward
-            adapters_dev_ = [(a.to(dev), b.to(dev), sc_l) for a, b, sc_l in self._lora_map[prefix_]]
+            adapters_dev_ = [(a.to(dev), b.to(dev), sc_l) for a, b, sc_l in now_]
 
             def _make_lora_linear(m, fn, adps):
                 def _lora_fwd(x: Tensor, sizes: list[int] | None = None) -> Tensor:
@@ -1960,7 +2064,7 @@ class StreamingMagi2Wrapper:
 
                 def _w4a8_linear(rows: Tensor, q_: Tensor, sr_: Tensor, sc_: Tensor, cb_: Tensor | None, gs_: int, rot_: int) -> Tensor:
                     if rows.shape[0] <= LARGE_VIDEO:
-                        return ck.w4a8_int8_linear(rows, q_, sr_, sc_, codebook=cb_, group_size=gs_, convrot_groupsize=rot_, out_dtype=rows.dtype)
+                        return kitchen("w4a8_int8_linear", rows.device)(rows, q_, sr_, sc_, codebook=cb_, group_size=gs_, convrot_groupsize=rot_, out_dtype=rows.dtype)
                     res = rows.new_empty(rows.shape[0], q_.shape[0])  # its INT32 copy of a long video would take GBs
                     for lo in range(0, rows.shape[0], LARGE_VIDEO):
                         res[lo : lo + LARGE_VIDEO] = _w4a8_linear(rows[lo : lo + LARGE_VIDEO], q_, sr_, sc_, cb_, gs_, rot_)
@@ -2143,8 +2247,10 @@ class StreamingMagi2Wrapper:
             def _batched_experts(x: Tensor, probs: Tensor, ids: Tensor) -> Tensor:
                 S, lH, d = x.shape
                 E = moe.num_experts
-                out = torch.zeros(S, lH, d, dtype=x.dtype, device=x.device)
                 active_heads = [h for h in range(lH) if moe.head_start + h < moe.num_heads]
+                # A long video has no room for a second tensor of this size. Every head reads only its own part of x and
+                # is written when it is finished, so the result can take the place of the input.
+                out = x if S > LARGE_VIDEO and len(active_heads) == lH else torch.zeros(S, lH, d, dtype=x.dtype, device=x.device)
                 if not active_heads:
                     return out
 
@@ -2158,12 +2264,8 @@ class StreamingMagi2Wrapper:
                 tasks: list[tuple[int, int, int]] = []
                 for h in active_heads:
                     base = h * E
-                    if is_vram_pack:
-                        for lo in range(0, E, epb):
-                            tasks.append((h, base + lo, base + min(lo + epb, E)))
-                    else:
-                        # Read 1 full head per I/O op (contiguous ~183 MB sequential read on NVMe!)
-                        tasks.append((h, base, base + E))
+                    # Read 1 full head per I/O op (contiguous ~183 MB sequential read on NVMe!)
+                    tasks.append((h, base, base + E))
 
                 def _fetch_task_cpu(t_idx: int, slot: int) -> dict[str, Tensor]:
                     # Wait until any prior CUDA DMA reading this slot's pinned buffer has finished!
@@ -2212,19 +2314,28 @@ class StreamingMagi2Wrapper:
                 # When Triton grouped MoE is active, rotate x[:, h] ONCE per head BEFORE index_select
                 # (top_k=8x less Hadamard work than rotating routed rows!)
                 shifted = (ids[:lH] + torch.arange(lH, device=ids.device, dtype=ids.dtype).view(-1, 1, 1) * E).flatten()
-                all_head_counts = torch.bincount(shifted, minlength=lH * E).view(lH, E).tolist()
+                counts_card = torch.bincount(shifted, minlength=lH * E).view(lH, E)
+                all_head_counts = counts_card.tolist()
+
+                orders: list[Tensor | None] = [None]
+
+                int8_now = (use_triton_now and is_qtip and not is_qtip15 and gu_rot == dn_rot == int8_experts.G
+                            and gu_gs == dn_gs == 64 and int8_experts.ON and int8_experts.usable(dev))
+                h16 = hadamard(16, dev).to(torch.float16).contiguous() if int8_now else None
 
                 def _head_routing(h: int) -> tuple[Tensor, Tensor, Tensor, Tensor | None, list[int]]:
                     flat = ids[h].flatten()
                     order = torch.argsort(flat, stable=True)
                     tokens = order // moe.top_k
+                    orders[0] = order
                     weights = probs[h].flatten()[order]
                     counts = all_head_counts[h]
                     head_x = x[:, h]
-                    head_x_rot = rotate_groups(head_x, gu_rot).contiguous() if use_triton_now else None
+                    head_x_rot = rotate_groups(head_x, gu_rot).contiguous() if use_triton_now and not int8_now else None
                     return tokens, weights, head_x, head_x_rot, counts
 
                 hot_limit = max(2048, self.token_chunk * (8 if self._small_card else 32))
+                rounded: tuple[int, Tensor, Tensor] | None = None  # head, its tokens in INT8, their scales
 
                 head_now, head_out = -1, None
                 for t_idx, (h, e0, e1) in enumerate(tasks):
@@ -2237,9 +2348,10 @@ class StreamingMagi2Wrapper:
                     if h != head_now:
                         if head_out is not None:
                             out[:, head_now] = head_out
-                        tokens = weights = head_x = head_x_rot = head_out = None  # free the last head first
+                        tokens = weights = head_x = head_x_rot = None  # free the last head first
+                        head_out = None
                         tokens, weights, head_x, head_x_rot, all_counts = _head_routing(h)
-                        head_now, head_out = h, torch.zeros(S, d, dtype=torch.float32, device=x.device)
+                        head_now = h
                     tok_offset = sum(all_counts[:local_e0])
                     sub_counts = all_counts[local_e0:local_e1]
                     sub_tokens_n = sum(sub_counts)
@@ -2290,7 +2402,7 @@ class StreamingMagi2Wrapper:
                     sub_wts = weights[tok_offset : tok_offset + sub_tokens_n]
                     sub_outputs: Tensor | None = None
 
-                    if use_triton_now and head_x_rot is not None:
+                    if use_triton_now and (int8_now or head_x_rot is not None):
                         try:
                             # Process at most `epb` experts at a time so unpacked BF16 stays bounded (~180 MB @ 64, ~360 MB @ 128)
                             sub_outputs = torch.empty(sub_tokens_n, d, dtype=x.dtype, device=dev)
@@ -2303,7 +2415,9 @@ class StreamingMagi2Wrapper:
                                     continue
                                 active_local = [idx for idx, cnt in enumerate(c_slice) if cnt > 0]
                                 active_counts = [c_slice[idx] for idx in active_local]
-                                if len(active_local) == len(c_slice):
+                                if int8_now or len(active_local) == len(c_slice):  # INT8: unpacking an unused expert costs less than a copy
+                                    if int8_now:
+                                        active_counts = c_slice
                                     gq, gsr, gsc = gu_q[lo:hi], gu_sr[lo:hi], gu_sc[lo:hi]
                                     dq, dsr, dsc = dn_q[lo:hi], dn_sr[lo:hi], dn_sc[lo:hi]
                                     gsn = gu_sgn[lo:hi] if gu_sgn is not None else None
@@ -2317,8 +2431,14 @@ class StreamingMagi2Wrapper:
                                     dsn = dn_sgn.index_select(0, idx_t) if dn_sgn is not None else None
                                     act_rel = active_local
 
-                                w_gu_rot = self._unpack_moe_slice(gq, gsr, gsc, gu_cb, gu_gs, is_prog, gu_prefix, e0 + lo, e0 + hi, act_rel, gu_cb16, sgn=gsn, is_qtip=is_qtip, is_qtip15=is_qtip15)
-                                w_dn_rot = self._unpack_moe_slice(dq, dsr, dsc, dn_cb, dn_gs, is_prog, dn_prefix, e0 + lo, e0 + hi, act_rel, dn_cb16, sgn=dsn, is_qtip=is_qtip, is_qtip15=is_qtip15)
+                                if int8_now:
+                                    w_gu_i8, gu_step = int8_experts.decode(gq, gsr, gsc, gu_cb, gu_gs)
+                                    w_dn_i8, dn_step = int8_experts.decode(dq, dsr, dsc, dn_cb, dn_gs)
+                                    if rounded is None or rounded[0] != h:
+                                        rounded = (h, *int8_experts.round_rows(head_x, h16))
+                                else:
+                                    w_gu_rot = self._unpack_moe_slice(gq, gsr, gsc, gu_cb, gu_gs, is_prog, gu_prefix, e0 + lo, e0 + hi, act_rel, gu_cb16, sgn=gsn, is_qtip=is_qtip, is_qtip15=is_qtip15)
+                                    w_dn_rot = self._unpack_moe_slice(dq, dsr, dsc, dn_cb, dn_gs, is_prog, dn_prefix, e0 + lo, e0 + hi, act_rel, dn_cb16, sgn=dsn, is_qtip=is_qtip, is_qtip15=is_qtip15)
 
                                 # Bound FP32/BF16 SwiGLU intermediates when a hot expert attracts many tokens
                                 for s_off in range(0, n_tok, hot_limit):
@@ -2331,17 +2451,25 @@ class StreamingMagi2Wrapper:
                                             cursor += n
                                     else:
                                         s_counts = active_counts
-                                    tile_table, bm = _build_tile_table(s_counts, dev)
-                                    rows_rot = head_x_rot.index_select(0, sub_toks[rel_tok + s_off : rel_tok + s_end]).contiguous()
-                                    gu_out = _grouped_mm_triton(rows_rot, w_gu_rot, tile_table, bm)
-                                    del rows_rot
-                                    hidden = _swiglu7_fast(gu_out)
-                                    del gu_out
+                                    bm = 32 if s_end - s_off <= len(s_counts) * 32 else 64
+                                    if int8_now:
+                                        tile_table = expert_kernels.tiles_on_card(
+                                            counts_card[h, local_e0 + lo : local_e0 + hi], s_off, s_end, bm, sum(-(-n // bm) for n in s_counts))
+                                    else:
+                                        tile_table = expert_kernels.tiles(s_counts, bm, dev)
+                                    picked = sub_toks[rel_tok + s_off : rel_tok + s_end]
+                                    if int8_now:
+                                        hidden = int8_experts.hidden(rounded[1], rounded[2], picked.int(), w_gu_i8, gu_step, tile_table, bm)
+                                        hidden, step = int8_experts.round_rows(hidden, h16)
+                                        sub_outputs[rel_tok + s_off : rel_tok + s_end] = int8_experts.output(hidden, step, w_dn_i8, dn_step, tile_table, bm)
+                                        del hidden, step, tile_table
+                                        continue
+                                    hidden = expert_kernels.gate_up(head_x_rot.index_select(0, picked), w_gu_rot, s_counts)
                                     hidden_rot = rotate_groups(hidden, dn_rot).contiguous()
                                     del hidden
                                     sub_outputs[rel_tok + s_off : rel_tok + s_end] = _grouped_mm_triton(hidden_rot, w_dn_rot, tile_table, bm)
                                     del hidden_rot, tile_table
-                                del w_gu_rot, w_dn_rot
+                                w_gu_rot = w_dn_rot = w_gu_i8 = w_dn_i8 = None
                                 rel_tok += n_tok
                         except torch.cuda.OutOfMemoryError:
                             raise
@@ -2351,7 +2479,7 @@ class StreamingMagi2Wrapper:
                             sub_outputs = None
                             if not self._triton_warned:
                                 self._triton_warned = True
-                                print(f"[MAGI-2] Triton grouped MoE failed ({exc}); falling back to ck.w4a8_int8_linear.", flush=True)
+                                print(f"[MAGI-2] Triton grouped MoE failed ({exc}); falling back to comfy-kitchen.", flush=True)
 
                     if sub_outputs is None:
                         sub_inputs = head_x.index_select(0, sub_toks)
@@ -2376,12 +2504,12 @@ class StreamingMagi2Wrapper:
                             for e, n in enumerate(sub_counts):
                                 if n:
                                     rows = sub_inputs[start : start + n]
-                                    gu_out = ck.w4a8_int8_linear(
+                                    gu_out = kitchen("w4a8_int8_linear", dev)(
                                         rows, gu_q[e], gu_sr[e], gu_sc[e], codebook=gu_cb,
                                         group_size=gu_gs, convrot_groupsize=gu_rot, out_dtype=x.dtype,
                                     )
                                     hidden = swiglu7(gu_out).to(x.dtype)
-                                    sub_outputs[start : start + n] = ck.w4a8_int8_linear(
+                                    sub_outputs[start : start + n] = kitchen("w4a8_int8_linear", dev)(
                                         hidden, dn_q[e], dn_sr[e], dn_sc[e], codebook=dn_cb,
                                         group_size=dn_gs, convrot_groupsize=dn_rot, out_dtype=x.dtype,
                                     )
@@ -2403,6 +2531,11 @@ class StreamingMagi2Wrapper:
                                     start += n
                             del w_gu, w_dn
 
+                    if use_triton_now:  # one kernel, straight into the result
+                        expert_kernels.weighted_sum(sub_outputs, orders[0], probs[h], out[:, h])
+                        del sub_outputs
+                        continue
+                    head_out = torch.zeros(S, d, dtype=torch.float32, device=x.device)
                     for lo in range(0, sub_tokens_n, 1 << 19):  # FP32 copies of a long video would take GBs
                         part = slice(lo, lo + (1 << 19))
                         head_out.index_add_(0, sub_toks[part], sub_outputs[part].float() * sub_wts[part, None])
@@ -2641,11 +2774,12 @@ class StreamingMagi2Wrapper:
                         vram_pk = torch.cuda.max_memory_allocated(self.device) / (1024**3) if self.device.type == "cuda" else 0.0
                         print(
                             f"[MAGI-2]   Step 1 layer {idx + 1:02d}/{total_layers:02d} ({elapsed:.1f}s elapsed) | "
-                            f"VRAM={vram_cur:.2f}/{vram_pk:.2f} GiB | cached={len(self._layer_moe_vram)} VRAM / {len(self._layer_moe_ram)} RAM",
+                            f"VRAM={vram_cur:.2f}/{vram_pk:.2f} GiB | cached={len(self._layer_moe_vram)} VRAM / {len(self._layer_moe_ram)} RAM, common weights of {len(self._dense_on_card)} layers on the card",
                             flush=True,
                         )
                         if idx + 1 == total_layers:
                             self._first_step_done = True
+                            kept_ram.drop()  # what this video had no use for
                     return res
                 return _wrapped
 
@@ -2714,7 +2848,7 @@ class StreamingMagi2Wrapper:
                 if k in self.reader:
                     b0, b1 = self.reader.tensor_info(k)["data_offsets"]
                     est_bytes += b1 - b0
-        can_vram = self.vram_cache_bytes > 0 and (self._layer_moe_vram_bytes + est_bytes <= self.vram_cache_bytes)
+        can_vram = self.vram_cache_bytes > 0 and (self._layer_moe_vram_bytes + est_bytes <= self._expert_card_bytes())
         can_ram = self.ram_cache_bytes > 0 and (self._layer_moe_ram_bytes + self._layer_non_moe_cache_bytes + est_bytes <= self.ram_cache_bytes)
         if not can_vram and not can_ram:
             return None
@@ -2727,7 +2861,7 @@ class StreamingMagi2Wrapper:
                 big = sfx in ("weight_t4", "weight_t2", "weight_t1", "weight_s_rel_t4", "weight_s_rel_t2", "weight_s_rel_t1")
                 pack[f"{side}_{sfx}"] = read_big(k) if big else self.reader.read_tensor(k, "cpu")
         item_bytes = sum(_tensor_bytes(v) for v in pack.values())
-        if can_vram and self._layer_moe_vram_bytes + item_bytes <= self.vram_cache_bytes:
+        if can_vram and self._layer_moe_vram_bytes + item_bytes <= self._expert_card_bytes():
             gpu_pack = {
                 k: v.to(self.device, dtype=torch.float32 if "codebook" in k else v.dtype)
                 for k, v in pack.items()
@@ -2994,7 +3128,6 @@ class StreamingMagi2Wrapper:
         clip_ids: list[Tensor],
     ) -> None:
         """Stream each MoE head ONCE from SSD/cache and apply to all B clips (in-place into contiguous ``[lH, S, d]`` ``clip_heads``)."""
-        import comfy_kitchen as ck
         from .native.transformer import swiglu7, swiglu7_pair
 
         B = len(clip_heads)
@@ -3055,11 +3188,11 @@ class StreamingMagi2Wrapper:
         tasks: list[tuple[int, int, int]] = []
         for h in active_heads:
             base = h * E
-            if is_vram_pack:
-                for lo in range(0, E, epb):
-                    tasks.append((h, base + lo, base + min(lo + epb, E)))
-            else:
-                tasks.append((h, base, base + E))
+            # Keep 1 full-head task even for VRAM-cached packs: the inner
+            # `for lo in range(0, n_exp, epb)` loop already chunks expert unpacking
+            # by `epb`, whereas splitting tasks forces `is_full_head=False` and
+            # round-trips unpinned float32 accumulators over PCIe on every chunk.
+            tasks.append((h, base, base + E))
 
         def _fetch_task_cpu(t_idx: int, slot: int) -> dict[str, Tensor]:
             self._wait_slot(slot)
@@ -3285,9 +3418,9 @@ class StreamingMagi2Wrapper:
                                 hidden_rot = rotate_groups(hidden, dn_rot)
                                 sub_out[cur_o : cur_o + n] = hidden_rot @ w_dn[e].t()
                             elif use_ck_w4:
-                                gu_out = ck.w4a8_int8_linear(rows, gu_q[lo + e], gu_sr[lo + e], gu_sc[lo + e], codebook=gu_cb, group_size=gu_gs, convrot_groupsize=gu_rot, out_dtype=dtype)
+                                gu_out = kitchen("w4a8_int8_linear", rows.device)(rows, gu_q[lo + e], gu_sr[lo + e], gu_sc[lo + e], codebook=gu_cb, group_size=gu_gs, convrot_groupsize=gu_rot, out_dtype=dtype)
                                 hidden = swiglu7(gu_out).to(dtype)
-                                sub_out[cur_o : cur_o + n] = ck.w4a8_int8_linear(hidden, dn_q[lo + e], dn_sr[lo + e], dn_sc[lo + e], codebook=dn_cb, group_size=dn_gs, convrot_groupsize=dn_rot, out_dtype=dtype)
+                                sub_out[cur_o : cur_o + n] = kitchen("w4a8_int8_linear", hidden.device)(hidden, dn_q[lo + e], dn_sr[lo + e], dn_sc[lo + e], codebook=dn_cb, group_size=dn_gs, convrot_groupsize=dn_rot, out_dtype=dtype)
                             else:
                                 hidden = swiglu7_pair(rows @ w_gu[e, :f_dim].t(), rows @ w_gu[e, f_dim:].t()).to(dtype)
                                 sub_out[cur_o : cur_o + n] = hidden @ w_dn[e].t()
@@ -3548,7 +3681,7 @@ class StreamingMagi2Wrapper:
                 vram_pk = torch.cuda.max_memory_allocated(dev) / (1024**3) if dev.type == "cuda" else 0.0
                 print(
                     f"[MAGI-2]   Step 1 layer {idx + 1:02d}/{total_layers:02d} ({elapsed:.1f}s elapsed, batch={B}) | "
-                    f"VRAM={vram_cur:.2f}/{vram_pk:.2f} GiB | cached={len(self._layer_moe_vram)} VRAM / {len(self._layer_moe_ram)} RAM",
+                    f"VRAM={vram_cur:.2f}/{vram_pk:.2f} GiB | cached={len(self._layer_moe_vram)} VRAM / {len(self._layer_moe_ram)} RAM, common weights of {len(self._dense_on_card)} layers on the card",
                     flush=True,
                 )
                 if idx + 1 == total_layers:

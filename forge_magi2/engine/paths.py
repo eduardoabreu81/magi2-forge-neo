@@ -88,7 +88,7 @@ def _folder_roots(categories: tuple[str, ...]) -> list[Path]:
 
 def _is_magi_name(name: str) -> bool:
     low = name.lower()
-    return "magi" in low or low.startswith(("qtip_", "lf_progressive", "lf_experts", "w4a8_sharded"))
+    return "magi" in low or low.startswith(("qtip_", "lf_progressive", "lf_experts", "w4a8_sharded", "entropack_"))
 
 
 def _look_into(folder: Path) -> tuple[bool, list[Path]]:
@@ -154,7 +154,7 @@ def _is_lora_name(name: str) -> bool:
     return (
         low.endswith(".safetensors")
         and low not in ("audio_latent_stats.safetensors", *TINY_DECODERS)
-        and not low.startswith(("qwen", "magi2_qtip", "magi2_w4a8", "magi2_lf_non_moe"))
+        and not low.startswith(("qwen", "magi2_qtip", "magi2_w4a8", "magi2_lf_non_moe", "entropack_"))
     )
 
 
@@ -195,6 +195,7 @@ def _is_asset(kind: str, child: Path) -> bool:
             ok = True
     elif kind == "video_decoder":
         ok = child.is_dir() and (child / "config.json").is_file() and (child / "model.safetensors").is_file()
+        ok = ok or (child.is_file() and child.suffix.lower() == ".pth" and "wan2.2" in child.name.lower())  # the full decoder
     elif kind == "audio_decoder":
         ok = (child.is_file() and child.suffix.lower() == ".pyt") or (
             child.is_dir() and (child / "pretrained_weight" / "ear_vae_44k.pyt").is_file()
@@ -273,7 +274,7 @@ def discover_models(kind: str) -> dict[str, Path]:
                 ok = _is_asset(kind, child)
             except OSError:  # unreadable entry, e.g. lost+found at the root of an ext4 disk
                 continue
-            if ok:
+            if ok and not (kind == "model" and "refiner" in child.name.lower()):  # chosen in the Refiner node
                 result.setdefault(child.name, child)
             if kind == "model":
                 try:

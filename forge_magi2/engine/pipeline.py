@@ -31,6 +31,7 @@ from PIL import Image, ImageDraw
 
 from . import card_memory, long_video
 from .lora import for_size
+from .lora import schedule as lora_schedule
 from .paths import find_audio_stats
 from .prompt_format import maybe_render_enhancer_json, normalize_r2v_tags
 from ..text_encoder import Magi2TextEncoder
@@ -67,6 +68,7 @@ class SwapConfig:
     ram_cache_gb: float = 0.0
     vram_cache_gb: float = 0.0
     direct_io: bool = True
+    keep_in_ram: bool = False
 
 
 NATIVE_CONFIG = Path(__file__).resolve().parent / "native" / "magi2.json"
@@ -239,7 +241,7 @@ def longest_seconds(free_gb: float, width: int, height: int, fps: float, clips: 
     else:
         tokens = max(0.0, free_gb - 3.5) * 1000 / (0.21 + 0.1 * (clips - 1))
     frames = int(tokens / ((width // 16) * (height // 16))) * 4 - 3
-    return max(0.0, int(frames / fps * 2) / 2)
+    return min(30.0, max(0.0, int(frames / fps * 2) / 2))  # the nodes make up to 30 s
 
 
 _MAGI2_RULES = (
@@ -668,6 +670,20 @@ def encode_references(
     }
 
 
+def encode_plain(text_encoder_path: Path, prompts: list[str], code_dir: Path) -> list[torch.Tensor]:
+    """The prompts as the refiner reads them: no chat template (needs the W4A8 text encoder)."""
+    device = get_device()
+    free_memory(device, unload_models=True)
+    start = time.time()
+    encoder = Magi2TextEncoder(text_encoder_path, device=device)
+    try:
+        texts = [encoder.encode_plain(p) for p in prompts]
+    finally:
+        encoder.close()
+    print(f"[MAGI-2] Text for the refiner in {time.time() - start:.1f}s", flush=True)
+    return texts
+
+
 def encode_text(
     text_encoder_path: Path,
     prompt: str,
@@ -814,6 +830,8 @@ def _make_checkpoint_path(
     for item in loras or []:
         if isinstance(item, dict) and item.get("skip_layers"):
             h.update(f"|skip={item['skip_layers']}".encode())
+        if isinstance(item, dict) and (item.get("first_step", 1) != 1 or item.get("last_step")):
+            h.update(f"|lsteps={item.get('first_step', 1)}-{item.get('last_step', 0)}".encode())
     if ref_latents:
         for rk in ("ref_audios", "ref_images", "ref_videos"):
             items = ref_latents.get(rk) or []
@@ -924,12 +942,11 @@ def _render_step_preview(
                 from .paths import resolve_asset
 
                 ensure_magi2_imports(code_dir)
-                from .native.turbo_vaed import get_turbo_vaed
 
                 vid_dec = resolve_asset("video_decoder", "auto")
                 turbo = None
                 try:
-                    turbo = get_turbo_vaed(str(vid_dec), device, torch.bfloat16)
+                    turbo = _video_decoder(vid_dec, device)
                     with torch.inference_mode():
                         px = turbo.decode(frame_c1hw.unsqueeze(0).to(device=device, dtype=torch.bfloat16))
                     # px: [1, 3, T_out, H, W] in [-1, 1]
@@ -978,10 +995,9 @@ def _render_batch_preview(
                     from .paths import resolve_asset
 
                     ensure_magi2_imports(code_dir)
-                    from .native.turbo_vaed import get_turbo_vaed
 
                     vid_dec = resolve_asset("video_decoder", "auto")
-                    turbo = get_turbo_vaed(str(vid_dec), device, torch.bfloat16)
+                    turbo = _video_decoder(vid_dec, device)
             except Exception:
                 turbo = None
 
@@ -1079,16 +1095,25 @@ def sample_latents(
     preview_step: int = 0,
     checkpoint_dir: str | Path | None = None,
     preview_cb: Callable | None = None,
-    spark_keep_percent: float = 20.0,
+    spark_keep_percent: float = 30.0,
     guide_audio: dict | None = None,
     film_cb: Callable | None = None,
+    show_simulations: bool = False,
+    sim_cb: Callable | None = None,
     plan_cb: Callable | None = None,
+    spark_warmup: str = "Flash H8",
+    local_seconds: tuple[float, float, int] | None = None,
+    small_steps: list[tuple[int, float]] | None = None,
+    vae_path: str | Path | None = None,
 ) -> dict:
     """Run joint video + stereo audio denoising with layer-streamed W4A8 MAGI-2.
 
     ``guide_audio``: result of ``encode_guide_audio``; its latents stay clean, so the video follows that sound.
     ``film_cb(step, video_x0)``: called after every step with the clip as it looks so far, [C, T, H, W].
-    ``plan_cb(dict)``: called once before the first step with the memory settings of this run."""
+    ``plan_cb(dict)``: called once before the first step with the memory settings of this run.
+    ``local_seconds``: (window, start of the video, steps in full size with full attention first), see ``local_attention``.
+    ``small_steps``: [(number of first steps, scale), ...] to begin at a smaller size, see ``small_start``.
+    ``vae_path``: the Wan 2.2 VAE that enlarges the video after these steps."""
     code_dir: Path = model_bundle["code_dir"]
     ensure_magi2_imports(code_dir)
     from .native.config import load_config
@@ -1167,7 +1192,7 @@ def sample_latents(
             flush=True,
         )
     print(
-        f"[MAGI-2] {width}x{height} @ {fps:g} fps, {seconds:g}s ({T} vid / {A} aud latents), "
+        f"[MAGI-2] {width}x{height} @ {fps:g} fps, {seconds:g}s = {4 * T - 3} frames ({T} vid / {A} aud latents), "
         f"steps={eff_steps}, sampler={'custom' if sampler is not None else sampler_name}, "
         f"scheduler={'custom' if sigmas is not None else scheduler} (v_shift={video_shift:g}, a_shift={audio_shift:g}), "
         f"top_k={top_k}, seed={seed}, batch={batch_n}, prompts={len(prompt_texts)}, cache={cache_mode} | preset={swap.vram_preset} "
@@ -1181,47 +1206,157 @@ def sample_latents(
 
     total_layers = len(model.block.layers)
     ticks = [0]
+    _sim_tel = None
+    _sim_prev_t = [0.0]
+    _sim_step_t0 = [0.0]
+
+    from .entropack_ops import EntroPackMagi2Wrapper, is_entropack_dir
+
+    _is_ep = is_entropack_dir(model_path)
+    if show_simulations and sim_cb is not None and not _is_ep:
+        import os
+        import time as _time
+        from .entropack_telemetry import EntroPackTelemetry
+
+        _ram_avail = 0
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as _mf:
+                for _ln in _mf:
+                    if _ln.startswith("MemAvailable:"):
+                        _ram_avail = int(_ln.split()[1]) * 1024
+                        break
+        except OSError:
+            pass
+        _v_free = 0
+        _cc_i8 = False
+        _dev_name = "GPU"
+        if device.type == "cuda" and torch.cuda.is_available():
+            _v_free = int(torch.cuda.mem_get_info(device)[0])
+            _p = torch.cuda.get_device_properties(device)
+            _dev_name = _p.name
+            _cc_i8 = (int(_p.major), int(_p.minor)) >= (8, 0)
+        _est_b = 0
+        try:
+            mp = Path(model_path)
+            if mp.is_file():
+                _est_b = mp.stat().st_size
+            elif mp.is_dir():
+                _est_b = sum(f.stat().st_size for f in mp.glob("*.safetensors"))
+        except OSError:
+            pass
+        _lbl = "QTIP 2-BIT" if "qtip" in str(model_path).lower() else ("W4A8" if "w4a8" in str(model_path).lower() else "MAGI-2")
+        _sim_tel = EntroPackTelemetry(
+            enabled=True,
+            target_bpp=2.0 if "qtip" in str(model_path).lower() else 4.0,
+            total_steps=eff_steps,
+            total_layers=total_layers,
+            moe_total_bytes=_est_b,
+            ram_available_bytes=_ram_avail,
+            vram_free_bytes=_v_free,
+            supports_int8_tc=_cc_i8,
+            ping_pong_enabled=True,
+            device_name=_dev_name,
+            backend_label=_lbl,
+            has_breakdown=False,
+            sim_cb=sim_cb,
+        )
+        _sim_prev_t[0] = _time.perf_counter()
 
     def _on_layer(_idx: int, _tot: int) -> None:
         ticks[0] += 1
+        if _sim_tel is not None:
+            import time as _time
+
+            _now = _time.perf_counter()
+            _dt_ms = max(0.1, (_now - _sim_prev_t[0]) * 1000.0)
+            _sim_prev_t[0] = _now
+            _cur_step = (ticks[0] - 1) // total_layers + 1
+            _cur_layer = (ticks[0] - 1) % total_layers
+            if _cur_layer == 0:
+                _sim_step_t0[0] = _now
+                _sim_tel.begin_step(_cur_step)
+            _sim_tel.record_layer(step_idx=_cur_step, layer_idx=_cur_layer, total_ms=_dt_ms)
+            if _cur_layer == total_layers - 1:
+                _sim_tel.end_step(max(_dt_ms, (_now - _sim_step_t0[0]) * 1000.0))
         if progress_cb is not None:
             progress_cb(ticks[0], eff_steps * total_layers)
 
-    wrapper = StreamingMagi2Wrapper(
-        model,
-        model_path,
-        device=device,
-        ram_cache_gb=swap.ram_cache_gb,
-        vram_cache_gb=vram_cache_gb,
-        top_k_override=int(top_k),
-        experts_per_batch=epb,
-        token_chunk=tchunk,
-        prefetch=swap.prefetch,
-        fast_grouped_mm=swap.fast_grouped_mm,
-        interrupt_cb=check_interrupted,
-        layer_progress_cb=_on_layer,
-        direct_io=swap.direct_io,
-        cache_mode=cache_mode,
-        total_steps=eff_steps,
-        batch_size=batch_n,
-        loras=loras,
-        progressive_experts_dir=model_bundle.get("progressive_experts_dir"),
-        progressive_bpw=model_bundle.get("progressive_bpw", "Off"),
-    )
+    from . import kept_ram, pread_safetensors, w4a8_ops
 
+    kept_ram.KEEP = w4a8_ops.LOCK_RAM = pread_safetensors.FILL_FIRST = bool(swap.keep_in_ram)
+    if not swap.keep_in_ram:
+        kept_ram.drop()
+    joined = batch_n > 1 and cache_mode == "Off (Exact)"  # all clips in one pass, see clips.py
+    if _is_ep:
+        wrapper = EntroPackMagi2Wrapper(
+            model,
+            model_path,
+            device=device,
+            ram_cache_gb=swap.ram_cache_gb,
+            vram_cache_gb=vram_cache_gb,
+            top_k_override=int(top_k),
+            experts_per_batch=epb,
+            token_chunk=tchunk,
+            interrupt_cb=check_interrupted,
+            layer_progress_cb=_on_layer,
+            total_steps=eff_steps,
+            loras=loras,
+            show_simulations=bool(show_simulations),
+            sim_cb=sim_cb,
+            direct_io=swap.direct_io,
+        )
+    else:
+        wrapper = StreamingMagi2Wrapper(
+            model,
+            model_path,
+            device=device,
+            ram_cache_gb=swap.ram_cache_gb,
+            vram_cache_gb=vram_cache_gb,
+            top_k_override=int(top_k),
+            experts_per_batch=epb,
+            token_chunk=tchunk,
+            prefetch=swap.prefetch,
+            fast_grouped_mm=swap.fast_grouped_mm,
+            interrupt_cb=check_interrupted,
+            layer_progress_cb=_on_layer,
+            direct_io=swap.direct_io,
+            cache_mode=cache_mode,
+            total_steps=eff_steps,
+            batch_size=1 if joined else batch_n,
+            loras=loras,
+            progressive_experts_dir=model_bundle.get("progressive_experts_dir"),
+            progressive_bpw=model_bundle.get("progressive_bpw", "Off"),
+        )
+
+    from .attention import layout, local_parts, sparse_now
+    refs_rows = [0]
+
+    local, small_count = None, 0
     step_counter = [0]
     step_t0 = [time.time()]
     run_model = [model.forward]
+    normal_forward = run_model[0]
 
     rescues = [0]
+    run_clips = [None]  # JoinedClips, once the memory plan is known
 
-    def _use_less_memory() -> bool:
+    def _use_less_memory(error: Exception | None = None) -> bool:
         """The card is full: keep the finished steps and prepare to repeat only this one."""
-        if swap.vram_preset == "Manual" or batch_n != 1 or rescues[0] == 2:
+        if swap.vram_preset == "Manual" or (batch_n != 1 and not joined) or rescues[0] == 2:
             return False
-        rescues[0] += 1
+        if error is not None:
+            print(f"[MAGI-2] {str(error).splitlines()[0]}", flush=True)
+        had_cache = _is_ep and wrapper.vram_cache_bytes > 0
         wrapper.free_card()
-        if rescues[0] == 1 and cache_mode == "Off (Exact)":
+        if had_cache:  # often enough, and working memory in RAM costs 10 s and more in every step
+            gc.collect()
+            torch.cuda.empty_cache()
+            print(f"[MAGI-2] The card is full. Step {step_counter[0] + 1} starts again without model parts on the card; the finished steps are kept", flush=True)
+            return True
+        rescues[0] += 1
+        if rescues[0] == 1 and joined:
+            run_clips[0].keep_state_on(None)
+        elif rescues[0] == 1 and cache_mode == "Off (Exact)":
             run_model[0] = long_video.enable(model)  # nothing new if the video already works this way
         else:
             wrapper.set_part_sizes(16, 512)
@@ -1234,15 +1369,35 @@ def sample_latents(
     def _timed_forward(*args, **kwargs):
         check_interrupted()
         t_s = time.time()
+        sparse = attention_backend == "Similar" and step_counter[0] >= steps // 2
+        sparse_now.set(sparse)
+        if small_count:  # the rows of the video in this step's size
+            size = step_seqs[step_grids[min(step_counter[0], len(step_grids) - 1)]]
+            layout.set((size.V, refs_rows[0]))
+        if local is not None:  # the first steps decide what is in the picture: there the whole video has to agree
+            local_parts.set(None if sparse or step_counter[0] < small_count + local_seconds[2] else local)
         out = None
         while out is None:
             try:
                 out = run_model[0](*args, **kwargs)
-            except torch.cuda.OutOfMemoryError:
-                if not _use_less_memory():
+            except torch.cuda.OutOfMemoryError as exc:
+                if not _use_less_memory(exc):
                     raise
         step_counter[0] += 1
         print(f"[MAGI-2] Step {step_counter[0]:02d}/{steps:02d} in {time.time() - t_s:.1f}s | {mem_str(device)}", flush=True)
+        return out
+
+    def _forward_clips(hiddens, ropes, ctxs):
+        sparse_now.set(attention_backend == "Similar" and wrapper._step_idx >= steps // 2)
+        if not joined:
+            return wrapper.run_batched_step(hiddens, ropes, ctxs)
+        out = None
+        while out is None:
+            try:
+                out = run_clips[0](hiddens, ropes, ctxs)
+            except torch.cuda.OutOfMemoryError:
+                if not _use_less_memory():
+                    raise
         return out
 
     model.forward = _timed_forward
@@ -1271,25 +1426,93 @@ def sample_latents(
         for t in prompt_texts
     ]
     clip_seqs = [seqs_unique[u] for u in clip_prompt_idx]
+    step_grids, step_seqs = [], {}
+    if small_steps:
+        from . import small_start
+
+        step_grids = small_start.grids(grid, small_steps, eff_steps)
+        small_count = sum(g != grid for g in step_grids)
+    if small_count:
+        if not use_official_euler or batch_n > 1:
+            raise ValueError("Grow works with sampler_name euler, scheduler magi2_shifted, the default shifts, one prompt and batch_size 1.")
+        save_resume_checkpoint = False
+        for g in dict.fromkeys(step_grids):
+            step_seqs[g] = clip_seqs[0] if g == grid else Sequence(
+                ec.data_proxy_config, grid=g, fps=float(fps) * (0.5 if g[0] != grid[0] else 1.0), stride=ec.vae_stride[0], audio_len=A,
+                text=prompt_texts[0].to(device), refs=refs_obj, device=device)
+        print("[MAGI-2] Small start: " + ", ".join(
+            f"{step_grids.count(g)} step(s) at {g[2] * ec.vae_stride[2]}x{g[1] * ec.vae_stride[1]}" for g in step_seqs), flush=True)
+        if vae_path is None:
+            print("[MAGI-2] Small start: Wan2.2_VAE.pth is not in models/vae. Without it, latent bicubic resizing "
+                  "can cause double-exposure ghosting (amplified by the Refiner). "
+                  "Download: hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir models/vae", flush=True)
+
+    def _enlarged(clean: torch.Tensor, frames: int, height: int, width: int, t: float) -> torch.Tensor:
+        t_s = time.time()
+        # Almost pure noise comes on top: the blocks that a direct enlargement leaves are not visible under it.
+        by_picture = vae_path is not None and (t < 0.95 or frames != clean.shape[1])
+        for attempt in range(2 if by_picture else 0):
+            try:
+                out = small_start.enlarge_picture(clean, height, width, vae_path, ec.vae_stride[1], frames)
+                print(f"[MAGI-2] Enlarged to {width * ec.vae_stride[2]}x{height * ec.vae_stride[1]} in {time.time() - t_s:.1f}s", flush=True)
+                return out
+            except torch.cuda.OutOfMemoryError:
+                if attempt == 0:
+                    wrapper.free_card()
+                gc.collect()
+                torch.cuda.empty_cache()
+        return small_start.resize(small_start.retime(clean, frames), height, width)
+
     seq_lens = [s.valid for s in seqs_unique]
     tok_desc = str(seq_lens[0]) if len(set(seq_lens)) == 1 else f"{min(seq_lens)}-{max(seq_lens)} (var)"
     print(f"[MAGI-2] Denoising {tok_desc} tokens (batch={batch_n}, prompts={len(seqs_unique)}) ...", flush=True)
     auto = swap.vram_preset != "Manual"
+    if local_seconds is not None:
+        if batch_n > 1 or cache_mode != "Off (Exact)" or device.type != "cuda":
+            raise ValueError("Long Video needs an NVIDIA card, speed_mode Exact, one prompt and batch_size 1.")
+        from . import local_attention
+
+        near, start = (max(1, round(s * float(fps) / ec.vae_stride[0])) if s > 0 else 0 for s in local_seconds[:2])
+        seq = clip_seqs[0]
+        local = local_attention.plan(T, seq.V // T, seq.A, seq.valid, near, start)
+        print("[MAGI-2] Long video: " + (f"every part looks at {local_seconds[0]:g} s around it and the first {local_seconds[1]:g} s, after {local_seconds[2]} full-size step(s) with the whole video"
+              if local else f"{seconds:g} s fit in one attention window"), flush=True)
     if device.type == "cuda":
         free_gb = card_memory.free_gb(device)
         card_memory.set_limit(device, free_gb - 0.7)
-    if auto and device.type == "cuda":
+    if joined:
+        from .clips import JoinedClips
+
+        tokens = sum(seq.total for seq in clip_seqs)
+        state_gb = tokens * 24576 * 2 / 2**30
+        needed = long_video.needed_gb(tokens) + state_gb + 2.0
+        on_card = device.type == "cuda" and needed <= free_gb
+        run_clips[0] = JoinedClips(model, device, device if on_card else None)
+        if not on_card:
+            wrapper.keep_ram_free(tokens * 24576 * 2)
+        fitting = min(vram_cache_gb, max(0.0, free_gb - needed - 3.0)) if on_card else 0.0
+        if auto and device.type == "cuda" and fitting < vram_cache_gb:
+            wrapper.set_vram_cache_gb(fitting)
+            vram_cache_gb = fitting
+        print(f"[MAGI-2] {batch_n} clips in one pass, {tokens} tokens" + ("" if on_card else f", {state_gb:.0f} GB of working memory in RAM"), flush=True)
+    elif auto and device.type == "cuda":
         tokens = max(seq_lens)
         fitting = cache_that_fits(vram_cache_gb, free_gb, tokens, batch_n)
-        in_ram = batch_n == 1 and cache_mode == "Off (Exact)" and memory_needed(tokens) > free_gb
+        in_ram = batch_n == 1 and cache_mode == "Off (Exact)" and (memory_needed(tokens) > free_gb or local is not None)
         if in_ram:
-            run_model[0] = long_video.enable(model)
-            fitting = 0.0
-            wrapper.keep_ram_free(tokens * 24576 * 2)
+            state_gb = tokens * 24576 * 2 / 2**30
+            on_card = long_video.needed_gb(tokens) + state_gb + 2.0 <= free_gb
+            run_model[0] = long_video.enable(model, device if on_card else None)
+            # the common weights of all layers are waited for in every step, so they get the room that is left
+            fitting = min(vram_cache_gb, max(0.0, free_gb - long_video.needed_gb(tokens) - state_gb - 4.0)) if on_card else 0.0
+            if not on_card:
+                wrapper.keep_ram_free(tokens * 24576 * 2)
             epb, tchunk = min(epb, 64), 4096  # there is room now, and small parts would be slow
             wrapper.set_part_sizes(epb, tchunk)
-            print(f"[MAGI-2] Long video: {tokens * 24576 * 2 / 2**30:.0f} GB of working memory go to RAM. It fits, but every step takes longer", flush=True)
-        needed = 2.5 + tokens / 1000 * long_video.GB_PER_1000_TOKENS if in_ram else memory_needed(tokens, batch_n)
+            print("[MAGI-2] Long video: computed in parts" + ("" if on_card else f", and {state_gb:.0f} GB of working memory go to RAM. It fits, but every step takes longer"), flush=True)
+        if _is_ep:  # EntroPack unpacks 64 whole experts at a time, two parts under way
+            fitting = max(0.0, min(fitting, float(int(free_gb - (long_video.needed_gb(tokens) if in_ram else memory_needed(tokens)) - 5.5))))
+        needed = long_video.needed_gb(tokens) if in_ram else memory_needed(tokens, batch_n)
         if needed > free_gb:
             print(
                 f"[MAGI-2] WARNING: this video needs about {needed:.0f} GB on the card and "
@@ -1303,15 +1526,24 @@ def sample_latents(
             epb, tchunk = 16, min(tchunk, 512)  # a tight fit: smaller parts at a time, the same result
             wrapper.set_part_sizes(epb, tchunk)
             print(f"[MAGI-2] Tight fit: {epb} experts at a time", flush=True)
+    if local is not None and run_model[0] is normal_forward:
+        run_model[0] = long_video.enable(model, device)
     if plan_cb is not None:
         plan_cb({"auto": auto, "vram_cache_gb": round(float(vram_cache_gb), 1), "ram_cache_gb": round(wrapper.ram_cache_bytes / 2**30, 1),
                  "experts_per_batch": int(epb), "token_chunk": int(tchunk)})
-    from .attention import backend, layout, spark_keep
+    from .attention import backend, spark_keep, step_backend
+    sparse_token = sparse_now.set(True)
+    local_token = local_parts.set(local)
     attention_token = backend.set(attention_backend)
     spark_token = spark_keep.set(float(spark_keep_percent) / 100)
-    attention_label = f"Spark (keep {float(spark_keep_percent):g}%)" if attention_backend == "Spark" else attention_backend
+    attention_label = attention_backend
+    if attention_backend == "Spark":
+        attention_label = f"Spark (keep {float(spark_keep_percent):g}%, first 20% {spark_warmup})"
+    elif attention_backend == "Similar":
+        attention_label = f"Similar (keep {float(spark_keep_percent):g}%)"
     seq0 = clip_seqs[0]
-    layout_token = layout.set((seq0.V, seq0.valid - seq0.V - seq0.A - prompt_texts[clip_prompt_idx[0]].shape[0]))
+    refs_rows[0] = seq0.valid - seq0.V - seq0.A - prompt_texts[clip_prompt_idx[0]].shape[0]
+    layout_token = layout.set((seq0.V, refs_rows[0]))
     ckpt_path: Path | None = None
     if save_resume_checkpoint and (use_official_euler or (sampler is None and sigmas is None and sampler_name == "euler")):
         ckpt_path = _make_checkpoint_path(
@@ -1328,15 +1560,20 @@ def sample_latents(
         if use_official_euler and batch_n == 1:
             from .native.sampling import _shift
 
-            schedule = torch.linspace(1.0, 0.0, eff_steps + 1, dtype=torch.float32)
+            schedule = lora_schedule(loras, eff_steps)
             video_ts, audio_ts = _shift(schedule, float(video_shift)), _shift(schedule, float(audio_shift))
             ff_dev = None if first_frame is None else first_frame.to(device)
 
             def _hold_single(x: torch.Tensor) -> torch.Tensor:
-                return x if ff_dev is None else torch.cat([ff_dev.to(x), x[:, 1:]], dim=1)
+                if ff_dev is None:
+                    return x
+                first = small_start.resize(ff_dev, *x.shape[-2:]) if small_count else ff_dev
+                return torch.cat([first.to(x), x[:, 1:]], dim=1)
 
             video_lat = sample_noise((1, ec.z_dim, *grid), seed=int(seed), stream="base_video", device=device)[0]
             audio_lat = sample_noise((1, A, 64), seed=int(seed), stream="base_audio", device=device)[0]
+            if small_count:
+                video_lat = sample_noise((1, ec.z_dim, *step_grids[0]), seed=int(seed), stream="base_video", device=device)[0]
             start_step = 0
             if ckpt_path is not None:
                 loaded = _load_step_checkpoint(ckpt_path, eff_steps, 1, tuple(video_lat.shape), tuple(audio_lat.shape))
@@ -1351,12 +1588,13 @@ def sample_latents(
 
             for i in range(start_step, eff_steps):
                 check_interrupted()
+                backend.set(step_backend(attention_backend, spark_warmup, sigmas_sched, step=i))
                 video_lat = _hold_single(video_lat)
                 audio_lat = _hold_audio(audio_lat)
-                video_t = video_ts[i].repeat(T)
+                video_t = video_ts[i].repeat(step_grids[i][0] if small_count else T)
                 if ff_dev is not None:
                     video_t[0] = 0
-                v_video, v_audio = clip_seqs[0].forward(model, video_lat, video_t, audio_lat, audio_t=_audio_time(audio_ts[i]))
+                v_video, v_audio = (step_seqs[step_grids[i]] if small_count else clip_seqs[0]).forward(model, video_lat, video_t, audio_lat, audio_t=_audio_time(audio_ts[i]))
                 if film_cb is not None:
                     _film(i + 1, _hold_single(video_lat - v_video * video_ts[i].to(video_lat.device)))
                 if int(preview_step) > 0 and (
@@ -1370,7 +1608,15 @@ def sample_latents(
                         print(f"[MAGI-2] Preview rendered at step {i + 1:02d}/{eff_steps:02d}", flush=True)
                     except Exception as exc:
                         print(f"[MAGI-2] Preview failed at step {i + 1:02d} (non-fatal): {exc}", flush=True)
-                video_lat = _hold_single(video_lat - v_video * (video_ts[i] - video_ts[i + 1]).to(video_lat.device))
+                if small_count and i + 1 < eff_steps and step_grids[i + 1] != step_grids[i]:
+                    size = step_grids[i + 1]
+                    clean = _enlarged(_hold_single(video_lat - v_video * video_ts[i].to(video_lat.device)), *size, float(video_ts[i + 1]))
+                    noise = sample_noise((1, ec.z_dim, *size), seed=int(seed), stream="base_video", device=device)[0]
+                    video_lat = small_start.add_noise(clean, noise, float(video_ts[i + 1]))
+                    del clean, noise
+                else:
+                    video_lat = video_lat - v_video * (video_ts[i] - video_ts[i + 1]).to(video_lat.device)
+                video_lat = _hold_single(video_lat)
                 audio_lat = _hold_audio(audio_lat - v_audio * (audio_ts[i] - audio_ts[i + 1]).to(audio_lat.device))
                 print(f"[magi2] step {i + 1}/{eff_steps}", flush=True)
                 if ckpt_path is not None:
@@ -1413,6 +1659,7 @@ def sample_latents(
 
             def _eval_vel(v_list: list[torch.Tensor], sigma_v: float, a_list: list[torch.Tensor], sigma_a: float):
                 check_interrupted()
+                backend.set(step_backend(attention_backend, spark_warmup, sigmas_sched, sigma=sigma_v))
                 t_s = time.time()
                 video_t = torch.full((T,), float(sigma_v), dtype=torch.float32, device=device)
                 if ff_dev is not None:
@@ -1452,7 +1699,7 @@ def sample_latents(
                 if pin_ok:
                     torch.cuda.current_stream(device).synchronize()
 
-                hiddens_cpu = wrapper.run_batched_step(hiddens_cpu, ropes, ctxs)
+                hiddens_cpu = _forward_clips(hiddens_cpu, ropes, ctxs)
                 vv_out: list[torch.Tensor] = []
                 av_out: list[torch.Tensor] = []
                 for b in range(batch_n):
@@ -1495,7 +1742,7 @@ def sample_latents(
             from .native.sequence import sinusoidal_embedding_1d, tokens
             from .native.sampling import _shift
 
-            schedule = torch.linspace(1.0, 0.0, int(steps) + 1, dtype=torch.float32)
+            schedule = lora_schedule(loras, int(steps))
             video_ts, audio_ts = _shift(schedule, ec.shift), _shift(schedule, ec.audio_shift)
             ff_dev = None if first_frame is None else first_frame.to(device)
 
@@ -1531,6 +1778,7 @@ def sample_latents(
 
             for i in range(start_step, int(steps)):
                 check_interrupted()
+                backend.set(step_backend(attention_backend, spark_warmup, sigmas_sched, step=i))
                 t_s = time.time()
                 video_t = video_ts[i].repeat(T)
                 if ff_dev is not None:
@@ -1569,7 +1817,7 @@ def sample_latents(
                     torch.cuda.current_stream(device).synchronize()
 
                 # Run ALL B clips through every layer loading each layer/head from SSD ONCE!
-                hiddens_cpu = wrapper.run_batched_step(hiddens_cpu, ropes, ctxs)
+                hiddens_cpu = _forward_clips(hiddens_cpu, ropes, ctxs)
 
                 # Post-adapter & Euler update per clip
                 dv = (video_ts[i] - video_ts[i + 1]).to(device)
@@ -1636,9 +1884,12 @@ def sample_latents(
             del videos, audios, ropes_u, ctxs_u, trows_u, ropes, ctxs, text_rows_list
     finally:
         backend.reset(attention_token)
+        local_parts.reset(local_token)
         layout.reset(layout_token)
+        sparse_now.reset(sparse_token)
         spark_keep.reset(spark_token)
         wrapper.close()
+        step_seqs.clear()
         del clip_seqs, seqs_unique, model, wrapper
         free_memory(device, unload_models=False)
 
@@ -1669,6 +1920,17 @@ def _tile_weight_1d(length: int, overlap: int, is_start: bool, is_end: bool) -> 
         if not is_end:
             w[-ov:] = ramp.flip(0)
     return w
+
+
+def _video_decoder(path: str | Path, device: torch.device):
+    """The small TurboVAED, or the full Wan 2.2 decoder for a ``.pth`` file."""
+    if Path(path).suffix.lower() == ".pth":
+        from .native.vae2_2 import get_vae2_2
+
+        return get_vae2_2(str(path), device, torch.bfloat16)
+    from .native.turbo_vaed import get_turbo_vaed
+
+    return get_turbo_vaed(str(path), device, torch.bfloat16)
 
 
 def _decode_video_tiled(
@@ -1792,7 +2054,6 @@ def decode_samples(
     ensure_magi2_imports(code_dir)
     from .native.config import load_config
     from .native.ear_vae import AudioVAE
-    from .native.turbo_vaed import get_turbo_vaed
     from .native.sampling import tail_frames
 
     device = get_device()
@@ -1820,7 +2081,7 @@ def decode_samples(
         sel_aud = samples["audio_lat"]
 
     print(f"[MAGI-2] Decoding video (tile_size={use_tile}) + stereo audio ...", flush=True)
-    turbo = get_turbo_vaed(str(video_decoder_path), device, torch.bfloat16)
+    turbo = _video_decoder(video_decoder_path, device)
     vid = _decode_video_tiled(turbo, sel_vid[None], device, spatial_stride=ec.vae_stride[1], tile_size=use_tile)
     del turbo
     free_memory(device, unload_models=False)
@@ -1857,7 +2118,6 @@ def decode_samples_batch(
     ensure_magi2_imports(code_dir)
     from .native.config import load_config
     from .native.ear_vae import AudioVAE
-    from .native.turbo_vaed import get_turbo_vaed
     from .native.sampling import tail_frames
 
     device = get_device()
@@ -1879,7 +2139,7 @@ def decode_samples_batch(
 
     print(f"[MAGI-2] Batch decoding {n_clips} clips (tile_size={use_tile}) ...", flush=True)
     images_list: list[torch.Tensor] = []
-    turbo = get_turbo_vaed(str(video_decoder_path), device, torch.bfloat16)
+    turbo = _video_decoder(video_decoder_path, device)
     try:
         for i, vlat in enumerate(vid_lats):
             check_interrupted()

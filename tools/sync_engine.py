@@ -16,8 +16,10 @@ TARGET = ROOT / "forge_magi2" / "engine"
 SOURCE_URL = "https://github.com/alisson-anjos/MAGI-2-ComfyUI"
 NOTE = "# Modified for magi2-forge by tools/sync_engine.py: runs in Forge Neo instead of ComfyUI.\n"
 
-FILES = ("__init__", "attention", "card_memory", "head_stream", "long_video", "lora", "paths", "pipeline",
-         "pread_safetensors", "progressive_experts", "prompt_format", "qwen_w4a8", "samplers", "w4a8_ops")
+FILES = ("__init__", "attention", "card_memory", "clips", "entropack_kernels", "entropack_ops", "entropack_telemetry",
+         "expert_kernels", "gate_budget", "head_stream", "int8_experts", "kept_ram", "kitchen", "local_attention",
+         "long_video", "lora", "paths", "pipeline", "pread_safetensors", "progressive_experts", "prompt_format",
+         "qwen_w4a8", "refiner", "samplers", "similar_attention", "slab_plan", "small_start", "stream_kernels", "w4a8_ops")
 LICENSES = ("LICENSE", "NOTICE")
 
 FOLDERS = ("import folder_paths  # type: ignore", "from ..host import folder_paths")
@@ -38,6 +40,11 @@ REPLACEMENTS = {
          "            stream_layers=True,\n"
          "        )\n",
          "        encoder = Magi2TextEncoder(text_encoder_path, device=device)\n", 2),
+        ("    encoder = W4A8JointTextEncoder(\n"
+         "        qwen_w4a8_path=text_encoder_path, tokenizer_dir=find_tokenizer_dir(text_encoder_path, code_dir, \"\"),\n"
+         "        device=device, stream_layers=True,\n"
+         "    )\n",
+         "    encoder = Magi2TextEncoder(text_encoder_path, device=device)\n", 1),
         ("from .paths import find_audio_stats, find_tokenizer_dir\n", "from .paths import find_audio_stats\n", 1),
     ],
     "native/references.py": [

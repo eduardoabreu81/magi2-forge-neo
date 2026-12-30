@@ -20,6 +20,7 @@ class TextEncoderTest(unittest.TestCase):
         for case in json.loads((forge_env.FIXTURES / "token_ids.json").read_text(encoding="utf-8")):
             with self.subTest(case["prompt"]):
                 self.assertEqual(text_encoder.prompt_ids(qwen, case["prompt"]), (case["ids"], case["start"]))
+                self.assertEqual(text_encoder.plain_ids(qwen, case["prompt"]), case["plain"])
 
     def test_features(self):
         import tiny
@@ -36,14 +37,18 @@ class TextEncoderTest(unittest.TestCase):
             try:
                 found = encoder.encode(tiny.PROMPT, [])
                 again = encoder.encode(tiny.PROMPT, [])
+                plain = encoder.encode_plain(tiny.PROMPT)
                 self.assertTrue(all(p.is_meta for p in encoder.model.layers.parameters()), "a layer stayed in memory")
             finally:
                 encoder.close()
-        expected = load_file(forge_env.FIXTURES / "reference.safetensors")["text_feature"].float()
         self.assertTrue(torch.equal(found, again))
-        self.assertEqual(expected.shape, found.shape)
-        error = float((found.float() - expected).norm() / expected.norm())
-        self.assertLess(error, 0.02)
+        reference = load_file(forge_env.FIXTURES / "reference.safetensors")
+        # the second one is without the rounding of bf16, which moves the nodes' own result by 10%
+        for name, feature, tolerance in (("text_feature", found, 0.02), ("plain_feature", plain, 0.1)):
+            with self.subTest(name):
+                expected = reference[name].float()
+                self.assertEqual(expected.shape, feature.shape)
+                self.assertLess(float((feature.float() - expected).norm() / expected.norm()), tolerance)
 
     def test_other_files_are_refused(self):
         import tiny

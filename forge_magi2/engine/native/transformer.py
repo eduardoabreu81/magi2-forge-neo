@@ -167,9 +167,16 @@ class Attention(nn.Module):
 
         q, k, v = parallel.seq_to_head(q), parallel.seq_to_head(k), parallel.seq_to_head(v)
         sinks = self.sinks.chunk(parallel.world_size(), dim=-1)[parallel.rank()]
-        out = parallel.head_to_seq(attention_with_sinks(q, k, v, sinks, ctx.valid))
-
         gate = torch.sigmoid(g).view(rows, H)
+        from ..attention import backend, head_need
+        from ..gate_budget import head_need as find_need
+
+        need = head_need.set(find_need(gate, v, self.linear_proj, ctx.sizes) if backend.get() == "Similar" else None)
+        try:
+            out = parallel.head_to_seq(attention_with_sinks(q, k, v, sinks, ctx.valid))
+        finally:
+            head_need.reset(need)
+
         out = (out[ctx.perm].float() * gate.float()[..., None]).flatten(1).bfloat16()
         return self.linear_proj(out, ctx.sizes)
 

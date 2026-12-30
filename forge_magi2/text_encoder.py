@@ -12,6 +12,7 @@ norm have no effect on it and are not run.
 from __future__ import annotations
 
 import gc
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -31,6 +32,9 @@ PREFIX = f"<|im_start|>user\n{RULES}{USER_PROMPT_LABEL}"
 SUFFIX = "<|im_end|>\n"
 NUM_LAYERS = FEATURE_LAYER + 1
 KEYS = "model.language_model."
+
+
+CJK = re.compile("([\u1100-\u11ff\u2e80-\ua4cf\ua840-\ud7af\uf900-\ufaff\ufe30-\ufe4f\uff65-\uffdc\U00020000-\U0002ffff])")
 
 
 def config_27b(num_layers: int = NUM_LAYERS):
@@ -70,6 +74,11 @@ def prompt_ids(tokenizer, prompt: str) -> tuple[list[int], int]:
     if len(body) > MAX_PROMPT_TOKENS:
         raise ValueError(f"MAGI-2 reads at most {MAX_PROMPT_TOKENS} prompt tokens, and this prompt has {len(body)}")
     return head + body + ids(SUFFIX), len(head)
+
+
+def plain_ids(tokenizer, prompt: str) -> list[int]:
+    """The prompt alone, as the refiner reads it: no chat message around it, and every CJK character apart."""
+    return [i for part in CJK.split(prompt) if part for i in tokenizer.encode(part, add_special_tokens=False).ids]
 
 
 class Magi2TextEncoder(W4A8JointTextEncoder):
@@ -141,7 +150,17 @@ class Magi2TextEncoder(W4A8JointTextEncoder):
         """[L, 5120] bf16 features of the prompt's tokens, on the CPU."""
         if groups:
             raise NotImplementedError("MAGI-2 references are not supported yet")
-        ids, start = prompt_ids(self.tokenizer, prompt)
+        return self._features(*prompt_ids(self.tokenizer, prompt))
+
+    @torch.inference_mode()
+    def encode_plain(self, prompt: str) -> torch.Tensor:
+        """The same features, for the refiner."""
+        ids = plain_ids(self.tokenizer, prompt)
+        if not ids:
+            raise ValueError("the prompt is empty")
+        return self._features(ids, 0)
+
+    def _features(self, ids: list[int], start: int) -> torch.Tensor:
         embeds = self._embed(torch.tensor([ids], dtype=torch.long))
         hidden, _ = self.model(None, embeds=embeds)
         feature = hidden[0, start:].to(device="cpu", dtype=torch.bfloat16)
