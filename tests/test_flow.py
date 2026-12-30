@@ -87,6 +87,22 @@ class SmoothTest(unittest.TestCase):
                     self.assertLessEqual(np.abs(out[2 * i + 1] - middle).max(), 1)
         np.testing.assert_array_equal(out[17], frames[8])
 
+    def test_mixed_frames_between_scenes_become_a_cut(self):
+        from forge_magi2 import rife
+
+        a, b = self.scene(1, 5), self.scene(2, 5)
+        for shares in ((0.4,), (0.3, 0.7), (0.2, 0.4, 0.6, 0.8)):
+            with self.subTest(shares):
+                mixed = [(a[-1] * (1 - s) + b[0] * s).astype(np.uint8) for s in shares]
+                frames = np.concatenate([a, np.stack(mixed), b])
+                self.assertEqual(rife.mixes(frames), {5 + i: 4 if s < 0.5 else 5 + len(shares) for i, s in enumerate(shares)})
+                out = rife.smooth(frames, lambda x, y: (x + y) / 2, torch.device("cpu"))
+                for frame in out[9:10 + 2 * len(shares)]:
+                    self.assertTrue(np.array_equal(frame, a[-1]) or np.array_equal(frame, b[0]))
+        self.assertEqual(rife.mixes(np.concatenate([a, b])), {})  # a clean cut
+        fade = np.stack([(a[0] * s).astype(np.uint8) for s in np.linspace(1, 0.4, 9)])
+        self.assertEqual(rife.mixes(fade), {})  # the light going down in one scene
+
     def test_network_takes_any_video_size(self):
         from forge_magi2 import rife
         from forge_magi2.rife.net import RIFE

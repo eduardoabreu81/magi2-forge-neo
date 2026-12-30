@@ -14,7 +14,7 @@
 - **MAGI-2 preset** - Euler, 16 steps, 640x352
 - **Frames** - takes the place of Batch Size when a MAGI-2 checkpoint is selected: 125 frames are 10 seconds at 12.5 FPS, and the longest video has 30 seconds
 - **FPS** 12.5 or 25, and **Include sound** for a silent video
-- **Smooth to 25 FPS** - at 12.5 FPS, [RIFE](https://github.com/hzwer/Practical-RIFE) draws a frame between every two, much faster than making them with MAGI-2. Cuts between scenes are found and kept clean. Its file (23 MB) is downloaded the first time. Very fast gestures can show a smear for one frame
+- **Smooth to 25 FPS** - at 12.5 FPS, [RIFE](https://github.com/hzwer/Practical-RIFE) draws a frame between every two, much faster than making them with MAGI-2. Cuts between scenes are found and kept clean, and the few mixed frames that MAGI-2 sometimes leaves between two scenes become a clean cut. Its file (23 MB) is downloaded the first time. Very fast gestures can show a smear for one frame
 - **Samplers** - Euler, Heun, DPM++ 2M and LCM. MAGI-2 brings its own schedule and does not use CFG or the negative prompt
 - **LoRAs** with the usual `<lora:name:1>`. With the DMD2 LoRA, 6 steps are enough
 - **Any memory size** - the model stays on the disk and is read while the video is made, with as much of it in VRAM and RAM as fits
