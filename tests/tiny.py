@@ -4,6 +4,7 @@ The same code runs on the original nodes (tools/make_reference.py) and on this e
 package it is given changes. The weights come from seeded generators, so both sides build the same files.
 """
 
+import contextlib
 import functools
 import importlib
 import json
@@ -157,13 +158,13 @@ def vae_files(package: str, folder: Path) -> None:
     torch.save(model.state_dict(), folder / "Wan2.2_VAE.pth")
 
 
-def run(package: str, folder: Path) -> dict[str, torch.Tensor]:
-    """Text to video, image to video and the decoding, on the tiny models."""
+@contextlib.contextmanager
+def installed(package: str, folder: Path):
+    """The tiny files in ``folder``, and the engine set to their sizes."""
     pipeline = importlib.import_module(f"{package}.pipeline")
     pipeline.ensure_magi2_imports()
     ear = importlib.import_module(f"{package}.native.ear_vae")
     wan = importlib.import_module(f"{package}.native.vae2_2")
-    paths = importlib.import_module(f"{package}.paths")
 
     transformer_file(package, folder / "magi2_tiny.safetensors")
     vae_files(package, folder)
@@ -176,6 +177,15 @@ def run(package: str, folder: Path) -> dict[str, torch.Tensor]:
     wan._video_vae = lambda pretrained_path, dim, **kwargs: saved[2](pretrained_path, dim=16, dec_dim=16, **kwargs)
     wan.Wan2_2_VAE = functools.partial(saved[3], device="cpu")  # its default is cuda
     try:
+        yield pipeline
+    finally:
+        pipeline.NATIVE_CONFIG, ear.EAR_VAE, wan._video_vae, wan.Wan2_2_VAE = saved
+
+
+def run(package: str, folder: Path) -> dict[str, torch.Tensor]:
+    """Text to video, image to video and the decoding, on the tiny models."""
+    paths = importlib.import_module(f"{package}.paths")
+    with installed(package, folder) as pipeline:
         code = paths.find_magi2_code_dir()
         bundle = {"model_path": folder / "magi2_tiny.safetensors", "code_dir": code,
                   "swap": pipeline.SwapConfig(vram_preset="Manual", experts_per_batch=8, token_chunk=256)}
@@ -197,6 +207,4 @@ def run(package: str, folder: Path) -> dict[str, torch.Tensor]:
                 samples |= {"video_lats": None, "audio_lats": None}
                 frames, audio, _ = pipeline.decode_samples(samples, folder / "turbo_vae", folder / "ear_vae", tile_size=0)
                 out["frames"], out["waveform"] = frames, audio["waveform"]
-    finally:
-        pipeline.NATIVE_CONFIG, ear.EAR_VAE, wan._video_vae, wan.Wan2_2_VAE = saved
     return {k: v.detach().cpu().contiguous().clone() for k, v in out.items()}

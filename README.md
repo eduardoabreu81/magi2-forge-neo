@@ -3,10 +3,44 @@
 > **Extension for [Stable Diffusion WebUI Forge - Neo](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo)**, based on Sand AI's [MAGI-2](https://huggingface.co/sand-ai/MAGI-2), which makes video and stereo sound together.
 
 > [!Important]
-> **Work in progress.** This repository holds the engine and its CPU tests. It has no interface yet, so installing it adds nothing to Forge Neo.
+> **Work in progress.** The engine was tested with the real model on one 48 GB NVIDIA card, on Linux. The interface was tested on the CPU with tiny random models, and not yet with the real one.
 
 > [!Warning]
 > **Non-commercial use only.** MAGI-2 and the code here that comes from it are under the [MAGI Model Community License](LICENSE), which also covers the videos you make and forbids training other models with them. Commercial use needs a written license from Sand AI. See also the [NOTICE](NOTICE).
+
+## Features
+
+- **txt2img and img2img** - Forge's own Generate button makes an MP4 with picture and stereo sound, shown in the result area and saved in Forge's folder for videos. In img2img, the input image is the first frame
+- **MAGI-2 preset** - Euler, 16 steps, 640x352
+- **Frames** - takes the place of Batch Size when a MAGI-2 checkpoint is selected: 125 frames are 10 seconds at 12.5 FPS, and the longest video has 30 seconds
+- **FPS** 12.5 or 25, and **Include sound** for a silent video
+- **Samplers** - Euler, Heun, DPM++ 2M and LCM. MAGI-2 brings its own schedule and does not use CFG or the negative prompt
+- **LoRAs** with the usual `<lora:name:1>`. With the DMD2 LoRA, 6 steps are enough
+- **Any memory size** - the model stays on the disk and is read while the video is made, with as much of it in VRAM and RAM as fits
+
+## Installation
+
+1. In Forge Neo, open **Extensions > Install from URL**, paste the address of this repository, install and restart. At startup the extension installs FFmpeg (`imageio-ffmpeg`) when there is none and, on Windows with an NVIDIA card, Triton, which makes every step faster.
+2. Put the checkpoint in `models/Stable-diffusion`, on an SSD: it is read again and again.
+3. Put the other files in `models/magi2`.
+
+| File | Where it goes | From |
+| --- | --- | --- |
+| `magi2_qtip_2bit.safetensors` (137 GB), `magi2_qtip_15_mix.safetensors` (113 GB) or `magi2_w4a8_int.safetensors` (275 GB) | `models/Stable-diffusion` | [Alissonerdx/MAGI-2-ComfyUI](https://huggingface.co/Alissonerdx/MAGI-2-ComfyUI) |
+| `qwen3.5_27b_w4a8_int.safetensors` (18 GB) | `models/magi2` | the same |
+| `audio_latent_stats.safetensors` | `models/magi2` | the same |
+| `config.json` and `model.safetensors` | `models/magi2/turbo_vae` | [sand-ai/MAGI-2-TurboVAED](https://huggingface.co/sand-ai/MAGI-2-TurboVAED) |
+| `ear_vae_44k.pyt` | `models/magi2/ear_vae/pretrained_weight` | [earlab/EAR_VAE](https://huggingface.co/earlab/EAR_VAE) |
+| `Wan2.2_VAE.pth`, for img2img | `models/magi2` | [Wan-AI/Wan2.2-TI2V-5B](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) |
+| LoRAs | `models/Lora` | the first repository |
+
+The files are found by name: nothing has to be selected in **VAE / Text Encoder**. The **MAGI-2 Video** panel says what is missing.
+
+## Not supported
+
+- Reference images, videos and sounds
+- Hires. fix, inpainting, Batch Count above 1 and the scripts of the Script menu
+- The checkpoints without experts (`non_moe`), whose experts come in separate files
 
 ## What is here
 
@@ -15,6 +49,7 @@
 | `forge_magi2/engine` | The MAGI-2 engine of [MAGI-2-ComfyUI](https://github.com/alisson-anjos/MAGI-2-ComfyUI), which reads the 482B model from the SSD piece by piece. Copied and adapted by `tools/sync_engine.py` |
 | `forge_magi2/host.py` | What the engine needs from Forge Neo: memory, folders, FFmpeg and Interrupt |
 | `forge_magi2/text_encoder.py` | The Qwen3.5-27B prompt encoder on Forge Neo's own Qwen3.5 code |
+| `forge_magi2/model.py`, `integration.py`, `ui.py` | MAGI-2 as Forge's loaded model, behind its Generate button, and the panel |
 | `tests` | CPU tests against the original nodes, with tiny random models |
 
 ## Tests

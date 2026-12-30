@@ -1,0 +1,244 @@
+"""MAGI-2 behind Forge's own Generate, in txt2img and img2img.
+
+Forge calls init, setup_conds and sample of the processing object for the input image, the prompt and the sampling. For
+a MAGI-2 checkpoint these three are replaced on that one object, and the engine does the work. Forge then handles the
+first frame as its image, and the MP4 goes to its folder for videos.
+"""
+
+import functools
+import uuid
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from . import files, host, media
+from .contracts import SAMPLERS, SCHEDULE, Magi2Error, Request, prompt_seconds
+
+REPLACED = ("init", "setup_conds", "sample")
+LATENT_UPSCALE = 3  # img2img's resize mode that works on Forge's own latents
+
+
+def select(p):
+    """The checkpoint of this generation when it is MAGI-2."""
+    from modules import sd_models, shared
+
+    name = getattr(p, "override_settings", {}).get("sd_model_checkpoint", shared.opts.sd_model_checkpoint)
+    info = sd_models.get_closet_checkpoint_match(name)
+    return info if info is not None and files.is_magi2(info.filename) else None
+
+
+def is_img2img(p) -> bool:
+    from modules import processing
+
+    return isinstance(p, processing.StableDiffusionProcessingImg2Img)
+
+
+def validate(p) -> None:
+    if getattr(p, "n_iter", 1) != 1:
+        raise Magi2Error("MAGI-2 makes one video at a time: set Batch Count to 1. Frames sets the video length.")
+    if getattr(p, "enable_hr", False) or getattr(p, "txt2img_upscale", False):
+        raise Magi2Error("Turn off Hires. fix for MAGI-2.")
+    if getattr(p, "script_args", ()) and p.script_args[0] not in (0, None, "None"):
+        raise Magi2Error("Select Script: None for MAGI-2.")
+    if is_img2img(p):
+        if not getattr(p, "init_images", None) or p.init_images[0] is None:
+            raise Magi2Error("Add an input image: in img2img it is the first frame of the video.")
+        if getattr(p, "image_mask", None) is not None:
+            raise Magi2Error("MAGI-2 does not inpaint. Use the img2img tab: the image is the first frame of the video.")
+        if getattr(p, "resize_mode", 0) == LATENT_UPSCALE:
+            raise Magi2Error("MAGI-2 does not have the latent upscale resize mode. Choose another one.")
+
+
+def before_process(p, fps=None, sound=True) -> None:
+    """Before Forge loads the model. Forge logs and swallows what a script raises, so an error waits for init, which
+    Forge calls itself."""
+    for name in REPLACED:
+        p.__dict__.pop(name, None)  # img2img's Batch tab uses the same object again
+    p.magi2_request = p.magi2_result = None
+    info = select(p)
+    if info is None:
+        return
+    try:
+        prepare(p, info, fps, sound)
+    except Magi2Error as error:
+        print(f"[MAGI-2] {error}")
+
+        def stop(*args, error=error, **kwargs):
+            raise error
+
+        p.init = stop
+
+
+def prepare(p, info, fps, sound) -> None:
+    from modules import shared
+
+    from .contracts import DEFAULT_FPS
+
+    validate(p)
+    first_frame = is_img2img(p)
+    asked = p.width, p.height, p.batch_size
+    request = Request(width=p.width, height=p.height, frames=p.batch_size, fps=fps or DEFAULT_FPS, sound=bool(sound),
+                      sampler=p.sampler_name or "Euler", steps=p.steps)
+    selected = getattr(p, "override_settings", {}).get("forge_additional_modules", shared.opts.forge_additional_modules) or []
+    components = files.find_components(info.filename, selected).require(first_frame)
+    media.find_ffmpeg(getattr(shared.opts, "magi2_ffmpeg_path", ""))
+
+    p.width, p.height, p.batch_size, p.sampler_name = request.width, request.height, 1, request.sampler
+    if asked != (request.width, request.height, request.frames):
+        print(f"[MAGI-2] {asked[0]}x{asked[1]} with {asked[2]} frames -> {request.width}x{request.height} with {request.frames} "
+              "(sizes are multiples of 16, and frames 4n + 1)")
+    p.magi2_request, p.magi2_components, p.magi2_image = request, components, None
+    p.disable_extra_networks = True  # Forge would apply the LoRAs to its own UNet; the engine applies them here
+    p.init = functools.partial(init, p)
+    p.setup_conds = functools.partial(setup_conds, p)
+    p.sample = functools.partial(sample, p)
+
+
+def process(p) -> None:
+    """After Forge corrected the sampler and scheduler names."""
+    request = getattr(p, "magi2_request", None)
+    if request is None:
+        return
+    p.cfg_scale, p.scheduler = 1.0, SCHEDULE
+    p.extra_generation_params.update({"MAGI-2 Frames": request.frames, "MAGI-2 FPS": f"{request.fps:g}", "MAGI-2 Sound": request.sound})
+
+
+def init(p, *args) -> None:
+    """The input image at the size of the video, with Forge's resize modes."""
+    if not getattr(p.sd_model, "is_magi2", False):
+        raise Magi2Error("Forge Neo did not load the MAGI-2 checkpoint. See the console.")
+    if not is_img2img(p):
+        return
+    from modules import images, shared
+
+    image = images.flatten(p.init_images[0], shared.opts.img2img_background_color)
+    p.magi2_image = images.resize_image(p.resize_mode, image, p.width, p.height).convert("RGB")
+
+
+def setup_conds(p) -> None:
+    p.c = p.uc = None  # the engine reads the prompt itself, brackets and JSON included
+
+
+def loras(p) -> list[dict]:
+    found = []
+    for params in (getattr(p, "extra_network_data", None) or {}).get("lora", []):
+        name, *weights = params.positional
+        try:
+            strength = float(params.named.get("unet", weights[1] if len(weights) > 1 else weights[0] if weights else 1.0))
+        except ValueError:
+            raise Magi2Error(f"The weight of the LoRA {name} is not a number.") from None
+        found.append({"path": files.lora_path(name), "strength": strength, "skip_layers": "auto"})
+    return found
+
+
+def ram_cache_gb() -> float:
+    """RAM for the experts that were already read. 20 GB, or 22% of a larger memory, stay free for everything else."""
+    import psutil
+
+    memory = psutil.virtual_memory()
+    return max(0.0, memory.available / 2**30 - max(20.0, 0.22 * memory.total / 2**30))
+
+
+def sample(p, *args, **kwargs):
+    """The whole generation. Returns the first frame as Forge's decoded image; the video waits in p.magi2_result."""
+    from modules import processing, shared
+
+    request = p.magi2_request
+    try:
+        first = generate(p, request)
+    except host.Interrupted:
+        print("[MAGI-2] interrupted")
+        preview = shared.state.current_image
+        first = torch.zeros(3, request.height, request.width)
+        if preview is not None:
+            pixels = np.asarray(preview.convert("RGB").resize((request.width, request.height)), dtype=np.float32) / 255
+            first = torch.from_numpy(pixels).permute(2, 0, 1)
+    return processing.DecodedSamples([first * 2 - 1])
+
+
+def generate(p, request: Request) -> torch.Tensor:
+    from modules import shared
+
+    from .engine import pipeline
+
+    engine, components, state = p.sd_model, p.magi2_components, shared.state
+    code = files.paths.find_magi2_code_dir()
+    adapters = loras(p)
+
+    state.textinfo = "MAGI-2: reading the prompt"
+    prompt = p.prompts[0]
+    key = prompt, str(components.text_encoder)
+    if engine.prompt is None or engine.prompt[0] != key:
+        engine.prompt = key, pipeline.encode_text(components.text_encoder, prompt, code)
+    pipeline.check_interrupted()
+
+    first_frame = None
+    if p.magi2_image is not None:
+        state.textinfo = "MAGI-2: reading the first frame"
+        first_frame = pipeline.encode_first_frame(components.image_encoder, p.magi2_image, request.width, request.height, code)
+
+    state.textinfo = None
+    state.sampling_step = 0
+
+    def progress(done, total, **kwargs):
+        # one tick per layer: a step can take a minute
+        total = total * request.evaluations // request.steps
+        state.sampling_steps, state.sampling_step = total, min(done, total - 1)
+
+    def preview(step, clean):
+        if shared.opts.live_previews_enable:
+            state.assign_current_image(pipeline._latent_preview_rgb(clean[:, clean.shape[1] // 2]))
+
+    bundle = {"model_path": engine.path, "code_dir": code, "swap": pipeline.SwapConfig(ram_cache_gb=ram_cache_gb()), "loras": adapters or None}
+    samples = pipeline.sample_latents(bundle, engine.prompt[1], request.width, request.height, request.seconds, request.fps, request.steps, 8,
+                                      int(p.seeds[0]), first_frame=first_frame, sampler_name=SAMPLERS[request.sampler],
+                                      progress_cb=progress, film_cb=preview)
+
+    state.textinfo = "MAGI-2: decoding the video and the sound"
+    frames, audio, _ = pipeline.decode_samples(samples, components.video_decoder, components.sound_decoder, tile_size=-1)
+    frames = frames[:request.frames]  # at 25 FPS the engine repeats the last one
+    first = frames[0].permute(2, 0, 1).float().cpu()
+    pixels = frames.clamp(0, 1).mul(255).round().to(torch.uint8).cpu().numpy()
+    sound = audio["waveform"][0].float().cpu().numpy() if request.sound else None
+    p.magi2_result = pixels, sound, int(audio["sample_rate"])
+    state.textinfo = None
+    return first
+
+
+def postprocess(p, processed) -> None:
+    """Forge logs and swallows what a script raises, so a problem here goes to the comments under the result."""
+    request, result = getattr(p, "magi2_request", None), getattr(p, "magi2_result", None)
+    if request is None:
+        return
+    p.magi2_result = None
+    p.batch_size = request.frames  # for the next image of img2img's Batch tab
+    if result is None:
+        processed.comments += "MAGI-2: no video, the generation was interrupted\n"
+        return
+    try:
+        processed.video_path = write(p, processed, request, *result)
+        processed.comments += f"Video saved to {processed.video_path}\n"
+    except Exception as error:
+        print(f"[MAGI-2] {error}")
+        processed.comments += f"MAGI-2: {error}\n"
+    end = prompt_seconds(p.prompts[0])
+    if end > request.seconds + 0.5:
+        processed.comments += (f"The prompt speaks of {end:g} seconds and the video has {request.seconds:.1f}. "
+                               "Raise Frames or shorten the timeline.\n")
+
+
+def write(p, processed, request: Request, pixels, sound, rate) -> str:
+    from modules import shared
+
+    infotext = processed.infotexts[0] if processed.infotexts else processed.info
+    folder = Path(shared.opts.outdir_samples or shared.opts.outdir_videos)  # where Forge puts its own videos
+    return media.export_video(pixels, sound, folder / f"magi2-{int(p.all_seeds[0])}-{uuid.uuid4().hex[:8]}.mp4", fps=request.fps, rate=rate,
+                              ffmpeg=getattr(shared.opts, "magi2_ffmpeg_path", ""), infotext=infotext,
+                              cancelled=lambda: shared.state.interrupted)
+
+
+def paste(infotext, params) -> None:
+    """Reading a video's settings back: Frames is Forge's Batch size."""
+    if "MAGI-2 Frames" in params:
+        params["Batch size"] = params["MAGI-2 Frames"]
