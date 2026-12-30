@@ -153,6 +153,11 @@ class FilesTest(unittest.TestCase):
             path = header_only(Path(folder) / "magi2_lf_non_moe.safetensors", bare)
             with self.assertRaisesRegex(Magi2Error, "no experts inside"):
                 files.check_experts(path)
+            packed = bare | {"block.layers.10.mlp.moe_mlp.W_down.ep_slab_000": ["U8", [8]]}
+            path = header_only(Path(folder) / "entropack_2b_unified.safetensors", packed)
+            self.assertTrue(files.is_magi2(path))
+            with self.assertRaisesRegex(Magi2Error, "EntroPack"):
+                files.check_experts(path)
 
 
 @unittest.skipUnless(forge_env.FORGE, "needs a Forge Neo checkout")

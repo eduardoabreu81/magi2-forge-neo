@@ -9,7 +9,8 @@ from pathlib import Path
 from .contracts import Magi2Error
 from .engine import paths
 
-MARKERS = ("pre_adapter.video_embedder.weight", "pre_adapter.audio_embedder.weight", "block.layers.0.attention.linear_proj.weight")
+MARKERS = ("pre_adapter.video_embedder.weight", "pre_adapter.audio_embedder.weight", "block.layers.0.attention.q_norm.weight")
+ENTROPACK = ".ep_slab_"
 EXPERTS = ".mlp.moe_mlp.W_down"
 
 TEXT_ENCODER = "qwen3.5_27b_w4a8_int.safetensors"
@@ -43,7 +44,11 @@ def is_magi2(path) -> bool:
 
 def check_experts(path) -> None:
     stat = os.stat(path)
-    if not any(EXPERTS in name for name in _names(str(path), stat.st_size, stat.st_mtime)):
+    names = _names(str(path), stat.st_size, stat.st_mtime)
+    if any(ENTROPACK in name for name in names):
+        raise Magi2Error(f"{Path(path).name} is an EntroPack file, which this extension does not read. "
+                         "Use magi2_qtip_2bit, magi2_qtip_15_mix or magi2_w4a8_int.")
+    if not any(EXPERTS in name for name in names):
         raise Magi2Error(f"{Path(path).name} has no experts inside: they come in separate files, which this extension does not read. "
                          "Use magi2_qtip_2bit, magi2_qtip_15_mix or magi2_w4a8_int.")
 

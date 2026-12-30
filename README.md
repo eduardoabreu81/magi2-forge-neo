@@ -3,7 +3,7 @@
 > **Extension for [Stable Diffusion WebUI Forge - Neo](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo)**, based on Sand AI's [MAGI-2](https://huggingface.co/sand-ai/MAGI-2), which makes video and stereo sound together.
 
 > [!Important]
-> **Work in progress.** The engine was tested with the real model on one 48 GB NVIDIA card, on Linux. The interface was tested on the CPU with tiny random models, and not yet with the real one.
+> **Work in progress.** Tested with the real model inside Forge Neo on one 48 GB NVIDIA card with 188 GB of RAM, on Linux. There, 5 seconds take about 3 minutes, 15 seconds about 7 and 30 seconds about 15, with the DMD2 LoRA and 6 steps. With the memory limited to that of a PC with a 12 GB card and 32 GB of RAM, a 5-second video used 8 GB of VRAM. The SSD of that machine was very fast (10 GB/s): a slower one takes longer.
 
 > [!Warning]
 > **Non-commercial use only.** MAGI-2 and the code here that comes from it are under the [MAGI Model Community License](LICENSE), which also covers the videos you make and forbids training other models with them. Commercial use needs a written license from Sand AI. See also the [NOTICE](NOTICE).
@@ -15,7 +15,7 @@
 - **Frames** - takes the place of Batch Size when a MAGI-2 checkpoint is selected: 125 frames are 10 seconds at 12.5 FPS, and the longest video has 30 seconds
 - **FPS** 12.5 or 25, and **Include sound** for a silent video
 - **Smooth to 25 FPS** - at 12.5 FPS, [RIFE](https://github.com/hzwer/Practical-RIFE) draws a frame between every two, much faster than making them with MAGI-2. Cuts between scenes are found and kept clean, and the few mixed frames that MAGI-2 sometimes leaves between two scenes become a clean cut. Its file (23 MB) is downloaded the first time. Very fast gestures can show a smear for one frame
-- **Samplers** - Euler, Heun, DPM++ 2M and LCM. MAGI-2 brings its own schedule and does not use CFG or the negative prompt
+- **Samplers** - Euler, Heun, DPM++ 2M and LCM, all tested with the real model. MAGI-2 brings its own schedule and does not use CFG or the negative prompt
 - **LoRAs** with the usual `<lora:name:1>`. With the DMD2 LoRA, 6 steps are enough
 - **Any memory size** - the model stays on the disk and is read while the video is made, with as much of it in VRAM and RAM as fits
 
@@ -41,7 +41,7 @@ The files are found by name: nothing has to be selected in **VAE / Text Encoder*
 
 - Reference images, videos and sounds
 - Hires. fix, inpainting, Batch Count above 1 and the scripts of the Script menu
-- The checkpoints without experts (`non_moe`), whose experts come in separate files
+- The checkpoints without experts (`non_moe`), whose experts come in separate files, and the EntroPack ones
 
 ## What is here
 
