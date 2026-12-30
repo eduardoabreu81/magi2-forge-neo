@@ -18,6 +18,8 @@
 - **Refine to 2x size and 25 FPS** - the refiner of MAGI-2 Preview redraws the finished video in one step, about twice as large and with twice the frames: 640x352 becomes 1360x752, and 896x512, the size it was made for, becomes 1920x1088
 - **EntroPack checkpoints** (NVIDIA cards) - files that the card unpacks by itself. The 2-bit one (131 GB) is a little smaller than the QTIP 2-bit and took twice as long per step on the card I tested
 - **Keep the model in RAM between videos**, in **Settings > MAGI-2** - the next video starts sooner (76 seconds instead of 101 for 5 seconds of video). The RAM stays in use until you generate with another model
+- **References** - images, videos and sounds in the panel, for a person, a place, a motion or a voice. Each file gets a name to write in the prompt: *@Image1 dances as in @Video1 and speaks with the voice of @Audio1*. A video brings its sound along. Up to 50 images, 10 videos and 10 sounds, videos and sounds of 2 to 30 seconds each; more of them take more memory and time
+- **Captions as JSON** - Sand AI's own caption format (`global_layer` and `dynamic_layer`) at the start of the prompt becomes the text MAGI-2 was trained with. [Regional Boxes](https://github.com/eduardoabreu81/sd-regional-boxes-neo) writes it from a timeline of shots
 - **Samplers** - Euler, Heun, DPM++ 2M and LCM, all tested with the real model. MAGI-2 brings its own schedule and does not use CFG or the negative prompt
 - **LoRAs** with the usual `<lora:name:1>`. With the DMD2 LoRA, 6 steps are enough
 - **Any memory size** - the model stays on the disk and is read while the video is made, with as much of it in VRAM and RAM as fits
@@ -35,7 +37,7 @@
 | `audio_latent_stats.safetensors` | `models/magi2` | the same |
 | `config.json` and `model.safetensors` | `models/magi2/turbo_vae` | [sand-ai/MAGI-2-TurboVAED](https://huggingface.co/sand-ai/MAGI-2-TurboVAED) |
 | `ear_vae_44k.pyt` | `models/magi2/ear_vae/pretrained_weight` | [earlab/EAR_VAE](https://huggingface.co/earlab/EAR_VAE) |
-| `Wan2.2_VAE.pth`, for img2img | `models/magi2` | [Wan-AI/Wan2.2-TI2V-5B](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) |
+| `Wan2.2_VAE.pth`, for img2img and references | `models/magi2` | [Wan-AI/Wan2.2-TI2V-5B](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) |
 | LoRAs | `models/Lora` | the first repository |
 | The three `model-0000N-of-00003.safetensors` of the folder `refiner` (13.5 GB), for the refiner | `models/magi2/magi2_refiner` | [sand-ai/MAGI-2-preview](https://huggingface.co/sand-ai/MAGI-2-preview) |
 | `adapters.pt` of the folder `refiner_w1t7_1step_r128` (1.2 GB), for the refiner | `models/magi2/refiner_w1t7_1step_r128` | [gc558/MAGI-2-preview-F1-Distill-RL-LoRAs](https://huggingface.co/gc558/MAGI-2-preview-F1-Distill-RL-LoRAs) |
@@ -44,7 +46,6 @@ The files are found by name: nothing has to be selected in **VAE / Text Encoder*
 
 ## Not supported
 
-- Reference images, videos and sounds
 - Hires. fix, inpainting, Batch Count above 1 and the scripts of the Script menu
 - The checkpoints without experts (`non_moe`), whose experts come in separate files, and the EntroPack ones in several parts (`_sharded`)
 
@@ -54,7 +55,7 @@ The files are found by name: nothing has to be selected in **VAE / Text Encoder*
 | --- | --- |
 | `forge_magi2/engine` | The MAGI-2 engine of [MAGI-2-ComfyUI](https://github.com/alisson-anjos/MAGI-2-ComfyUI), which reads the 482B model from the SSD piece by piece. Copied and adapted by `tools/sync_engine.py` |
 | `forge_magi2/host.py` | What the engine needs from Forge Neo: memory, folders, FFmpeg and Interrupt |
-| `forge_magi2/text_encoder.py` | The Qwen3.5-27B prompt encoder on Forge Neo's own Qwen3.5 code |
+| `forge_magi2/text_encoder.py` | The Qwen3.5-27B prompt encoder on Forge Neo's own Qwen3.5 code; `vision.py` is how it sees the references |
 | `forge_magi2/model.py`, `integration.py`, `ui.py` | MAGI-2 as Forge's loaded model, behind its Generate button, and the panel |
 | `forge_magi2/rife` | Smooth to 25 FPS: the RIFE 4.25 network and the search for cuts |
 | `tests` | CPU tests against the original nodes, with tiny random models |
