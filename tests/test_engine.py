@@ -37,6 +37,10 @@ class EngineTest(unittest.TestCase):
     def test_latents(self):
         self.check("t2v_video", "t2v_audio", "i2v_video", "i2v_audio", "lcm_video", "lcm_audio", tolerance=0.06)
 
+    def test_references(self):
+        self.check("reference_images0", "reference_videos0", "reference_audios0", "reference_audios1", tolerance=0.01)
+        self.check("r2v_video", "r2v_audio", tolerance=0.06)
+
     def test_routing(self):
         """Nearly every row picks the same 2 of 8 experts; a rounding error may change a few."""
         for name in ("routed_video", "routed_audio"):

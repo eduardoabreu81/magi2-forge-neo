@@ -29,6 +29,13 @@ QWEN = {"hidden_size": 256, "intermediate_size": 512, "num_attention_heads": 2, 
         "linear_num_key_heads": 2, "linear_num_value_heads": 6, "linear_key_head_dim": 128, "linear_value_head_dim": 128,
         "vocab_size": 997}
 QWEN_LAYERS = 8  # the file has two more layers than the encoder needs, like the real one
+VISION = {"hidden_size": 64, "num_heads": 4, "intermediate_size": 128, "depth": 2, "patch_size": 16, "temporal_patch_size": 2, "in_channels": 3,
+          "spatial_merge_size": 2, "num_position_embeddings": 2304, "out_hidden_size": 256}
+IMAGE_PAD, VIDEO_PAD = 995, 996  # in the small vocabulary
+FIXTURES = Path(__file__).parent / "fixtures"
+REFERENCES = [{"image_path": str(FIXTURES / "reference.png")}, {"video_path": str(FIXTURES / "reference.mov"), "audio_path": str(FIXTURES / "reference.mov")},
+              {"audio_path": str(FIXTURES / "reference.mov")}]
+REFERENCE_PROMPT = "figure_1 dances as in video_1."
 PROMPT = "A potter lifts a wet bowl off the wheel. Rain ticks on the tin roof."
 TURBO = {"decoder_block_out_channels": [16, 16, 32, 32], "decoder_causal": False, "latent_channels": 48,
          "decoder_layers_per_block": [1, 1, 1, 1, 1], "out_channels": 3, "patch_size": 2, "patch_size_t": 1,
@@ -91,6 +98,11 @@ def fake_ids(text: str) -> list[int]:
     return [ord(c) % QWEN["vocab_size"] for c in text]
 
 
+def small_ids(ids: list[int], image: int, video: int) -> list[int]:
+    """The ids of the real tokenizer in the small vocabulary, the places of the pictures and videos still marked."""
+    return [IMAGE_PAD if i == image else VIDEO_PAD if i == video else i % 990 for i in ids]
+
+
 def qwen_file(path: Path) -> None:
     """A small Qwen3.5 text model with the key names of the published encoder."""
     gen = torch.Generator().manual_seed(2)
@@ -135,6 +147,26 @@ def qwen_file(path: Path) -> None:
                 f"{attn}.dt_bias": plain(q["linear_num_value_heads"], 0.5),
                 f"{attn}.A_log": torch.rand(q["linear_num_value_heads"], generator=gen) * 2,
             }
+
+    v, size, root = VISION, VISION["hidden_size"], "model.visual"
+    merged = size * 4
+
+    def int8(prefix, rows, columns):
+        return {f"{prefix}.weight": torch.randint(-127, 128, (rows, columns), dtype=torch.int8, generator=gen),
+                f"{prefix}.weight_scale": (0.5 + torch.rand(rows, 1, generator=gen)) / 73 / columns**0.5,
+                f"{prefix}.bias": plain(rows, 0.05), f"{prefix}.comfy_quant": _marker({"format": "int8_tensorwise", "convrot": False})}
+
+    tensors |= {f"{root}.patch_embed.proj.weight": plain((size, 3, 2, 16, 16), 0.03), f"{root}.patch_embed.proj.bias": plain(size, 0.05),
+                f"{root}.pos_embed.weight": plain((v["num_position_embeddings"], size), 0.5),
+                f"{root}.merger.norm.weight": plain(size, 0.05, mean=1.0), f"{root}.merger.norm.bias": plain(size, 0.05),
+                f"{root}.merger.linear_fc1.bias": plain(merged, 0.05), f"{root}.merger.linear_fc2.bias": plain(h, 0.05)}
+    tensors |= w4a8(f"{root}.merger.linear_fc1", merged, merged, gen) | w4a8(f"{root}.merger.linear_fc2", h, merged, gen)
+    for i in range(v["depth"]):
+        block = f"{root}.blocks.{i}"
+        tensors |= int8(f"{block}.attn.qkv", 3 * size, size) | int8(f"{block}.attn.proj", size, size)
+        tensors |= int8(f"{block}.mlp.linear_fc1", v["intermediate_size"], size) | int8(f"{block}.mlp.linear_fc2", size, v["intermediate_size"])
+        for n in ("norm1", "norm2"):
+            tensors |= {f"{block}.{n}.weight": plain(size, 0.05, mean=1.0), f"{block}.{n}.bias": plain(size, 0.05)}
     save_file(tensors, str(path))
 
 
@@ -197,8 +229,15 @@ def run(package: str, folder: Path) -> dict[str, torch.Tensor]:
         settings = dict(width=WIDTH, height=HEIGHT, seconds=SECONDS, fps=FPS, steps=STEPS, seed=7)
         # With all 8 experts the result is continuous, and other builds of PyTorch give nearly the same. With 2 of 8, a
         # rounding error can choose another expert: "routed" is compared row by row, after a single step.
+        references = importlib.import_module(f"{package}.native.references")
+        buckets, references.IMAGE_BUCKETS = references.IMAGE_BUCKETS, ((64, 64), (96, 64))  # the real ones start at 1 megapixel
+        try:
+            seen = pipeline.encode_references({"groups": REFERENCES}, folder / "Wan2.2_VAE.pth", folder / "ear_vae", code)
+        finally:
+            references.IMAGE_BUCKETS = buckets
+        out |= {f"reference_{kind}{i}": x for kind in ("images", "videos", "audios") for i, x in enumerate(seen[f"ref_{kind}"])}
         cases = {"t2v": {"top_k": 8}, "i2v": {"top_k": 8, "first_frame": first}, "lcm": {"top_k": 8, "sampler_name": "lcm"},
-                 "routed": {"top_k": 2, "steps": 1}}
+                 "routed": {"top_k": 2, "steps": 1}, "r2v": {"top_k": 8, "ref_latents": seen}}
         for name, extra in cases.items():
             samples = pipeline.sample_latents(bundle, cond, **settings | extra)
             out[f"{name}_video"], out[f"{name}_audio"] = samples["video_lat"], samples["audio_lat"]

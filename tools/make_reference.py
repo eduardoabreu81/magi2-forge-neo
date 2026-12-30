@@ -2,8 +2,8 @@
 
     python tools/make_reference.py <checkout of MAGI-2-ComfyUI> [folder with more packages]
 
-Needs an environment with torch, transformers 5.17 or newer, comfy-kitchen, diffusers, einops and pydantic; ComfyUI
-itself is not needed. The optional folder is searched after that environment's own packages.
+Needs an environment with torch and torchvision for the CPU, transformers 5.17 or newer, comfy-kitchen, diffusers,
+einops, pydantic and jinja2, and FFmpeg; ComfyUI itself is not needed. The optional folder is searched after that environment's own packages.
 """
 
 import json
@@ -27,6 +27,8 @@ import torch
 from safetensors.torch import load_file, save_file
 
 QWEN_REPO = "https://huggingface.co/Qwen/Qwen3.5-27B/resolve/main/"
+# as in the released config.json
+ROPE = {"mrope_interleaved": True, "mrope_section": [11, 11, 10], "rope_type": "default", "rope_theta": 10000000, "partial_rotary_factor": 0.25}
 PROMPTS = [
     "A kite maker tests a paper dragon on a windy beach.",
     "  Two spaces first,\nthen a line break, and a trailing space ",
@@ -49,6 +51,8 @@ def text_features(folder: Path) -> dict[str, torch.Tensor]:
     root = "model.language_model."
     state = {}
     for key, value in file.items():
+        if not key.startswith(root):
+            continue
         if key.endswith(".weight") and f"{key}_codebook" in file:
             value = dequant_w4a8(value, file[f"{key}_s_rel"], file[f"{key}_s_channel"], file[f"{key}_codebook"])
         elif key.endswith("embed_tokens.weight"):
@@ -56,7 +60,7 @@ def text_features(folder: Path) -> dict[str, torch.Tensor]:
         elif "weight_" in key or key.endswith("comfy_quant"):
             continue
         state[key.removeprefix(root)] = value
-    config = Qwen3_5TextConfig(**tiny.QWEN, num_hidden_layers=tiny.QWEN_LAYERS,
+    config = Qwen3_5TextConfig(**tiny.QWEN, rope_parameters=ROPE, num_hidden_layers=tiny.QWEN_LAYERS,
                                layer_types=["full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(tiny.QWEN_LAYERS)])
     config._attn_implementation = "sdpa"
     model = Qwen3_5TextModel(config).eval()
@@ -71,6 +75,49 @@ def text_features(folder: Path) -> dict[str, torch.Tensor]:
         assert len(hidden) == tiny.QWEN_LAYERS + 1
         found[name] = hidden[-3][0, start:].clone()
     return found
+
+
+def reference_features(folder: Path) -> dict[str, torch.Tensor]:
+    """The node's own reading of a message with an image, a video and a sound, by the released processor, then the small
+    model in its place: transformers' Qwen3.5 with its vision part, in float32."""
+    from backend.native.text_encoder import JointTextEncoder
+    from backend.w4a8_ops import dequant_w4a8
+    from transformers import AutoProcessor, Qwen3_5Model
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config
+
+    helper = object.__new__(JointTextEncoder)
+    helper.processor, helper.device = AutoProcessor.from_pretrained("Qwen/Qwen3.5-27B"), "cpu"
+    inputs, start = JointTextEncoder._inputs(helper, tiny.REFERENCE_PROMPT, tiny.REFERENCES)
+    ids = inputs["input_ids"][0].tolist()
+    pads = [helper.processor.tokenizer.convert_tokens_to_ids(t) for t in ("<|image_pad|>", "<|video_pad|>")]
+
+    file, state = load_file(folder / "qwen_tiny.safetensors"), {}
+    for key, value in file.items():
+        if key.endswith(".weight") and f"{key}_codebook" in file:
+            value = dequant_w4a8(value, file[f"{key}_s_rel"], file[f"{key}_s_channel"], file[f"{key}_codebook"])
+        elif f"{key}_scale" in file:
+            value = value.float() * file[f"{key}_scale"]
+        elif "weight_" in key or key.endswith("comfy_quant"):
+            continue
+        state[key.removeprefix("model.")] = value
+    layers = ["full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(tiny.QWEN_LAYERS)]
+    config = Qwen3_5Config(text_config={**tiny.QWEN, "rope_parameters": ROPE, "num_hidden_layers": tiny.QWEN_LAYERS, "layer_types": layers},
+                           vision_config={**tiny.VISION, "deepstack_visual_indexes": []}, image_token_id=tiny.IMAGE_PAD, video_token_id=tiny.VIDEO_PAD)
+    model = Qwen3_5Model(config).eval()
+    result = model.load_state_dict(state, strict=False)
+    assert not result.missing_keys and not result.unexpected_keys, result
+    helper.model = model.float()
+    inputs["input_ids"] = torch.tensor([tiny.small_ids(ids, *pads)])
+    with torch.inference_mode():
+        embeds, positions = JointTextEncoder._embed(helper, inputs)
+        hidden = model(inputs_embeds=embeds, position_ids=positions, attention_mask=inputs["attention_mask"], use_cache=False,
+                       output_hidden_states=True).hidden_states
+        turn = model.language_model.rotary_emb(embeds, positions[-3:])
+    return {"message_turn": torch.cat([x[0] for x in turn], dim=-1).contiguous(), "message_ids": torch.tensor(ids), "message_start": torch.tensor([start]), "message_positions": positions[-3:, 0].contiguous(),
+            "image_grid": inputs["image_grid_thw"], "video_grid": inputs["video_grid_thw"],
+            # a part of the patches is enough: every 5th, and every 7th number of it
+            "image_patches": inputs["pixel_values"][::5, ::7].contiguous(), "video_patches": inputs["pixel_values_videos"][:, ::7].contiguous(),
+            "seen": embeds[0][(inputs["input_ids"][0] >= tiny.IMAGE_PAD)].contiguous(), "reference_feature": hidden[-3][0, start:].contiguous()}
 
 
 def plain_ids(ids, prompt: str) -> list[int]:
@@ -129,7 +176,7 @@ def main() -> None:
     torch.set_num_threads(4)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         out = tiny.run("backend", Path(folder))
-        out |= text_features(Path(folder))
+        out |= text_features(Path(folder)) | reference_features(Path(folder))
     save_file(out, str(FIXTURES / "reference.safetensors"))
     (FIXTURES / "token_ids.json").write_text(json.dumps(token_ids()) + "\n", encoding="utf-8", newline="\n")
     for name, value in out.items():
