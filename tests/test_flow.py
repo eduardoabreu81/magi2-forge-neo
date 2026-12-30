@@ -304,6 +304,10 @@ class FlowTest(unittest.TestCase):
         with mock.patch.object(self.integration.files, "lora_path", lambda name: Path(f"{name}.safetensors")):
             self.assertEqual(self.integration.loras(p), [{"path": Path("dmd2_v3.safetensors"), "strength": 0.8, "skip_layers": "auto"}])
 
+    def test_the_space_of_a_lora_is_not_part_of_the_prompt(self):
+        self.generate(self.processing(prompts=["a red kite "]))
+        self.assertEqual(self.encoded, ["a red kite"])
+
     def test_ram_cache(self):
         from forge_magi2.engine import w4a8_ops
 

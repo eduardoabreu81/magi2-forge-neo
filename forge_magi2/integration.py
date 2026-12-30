@@ -173,7 +173,7 @@ def generate(p, request: Request) -> torch.Tensor:
     adapters = loras(p)
 
     state.textinfo = "MAGI-2: reading the prompt"
-    prompt = p.prompts[0]
+    prompt = p.prompts[0].strip()  # Forge leaves the space before a <lora:...>, and it would be one more token
     key = prompt, str(components.text_encoder)
     if engine.prompt is None or engine.prompt[0] != key:
         engine.prompt = key, pipeline.encode_text(components.text_encoder, prompt, code)
