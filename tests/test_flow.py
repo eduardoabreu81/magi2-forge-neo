@@ -417,8 +417,10 @@ class FlowTest(unittest.TestCase):
             again = self.processing(prompt="@Image1 waves", prompts=["@Image1 waves"])
             self.generate(again, references=paths, video_sound=True)
             quiet = self.processing(prompt="@Video1", prompts=["@Video1"])
-            self.generate(quiet, references=paths)
+            _, silent = self.generate(quiet, references=paths)
         self.assertTrue(Path(processed.video_path).is_file(), processed.comments)
+        self.assertIn("2 steps often gives a metallic voice", processed.comments)
+        self.assertNotIn("metallic", silent.comments)
         self.assertEqual(groups, [{"image_path": paths[0]}, {"video_path": paths[1], "audio_path": paths[1]}])
         self.assertEqual(p.extra_generation_params["MAGI-2 References"], "1 image, 1 video, sound of the videos")
         self.assertEqual(self.seen_groups, [{"image_path": paths[0]}, {"video_path": paths[1]}])  # the picture alone, unless asked

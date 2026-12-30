@@ -70,6 +70,10 @@ def needs_images(found: list[dict]) -> bool:
     return any("image_path" in g or "video_path" in g for g in found)
 
 
+def has_sound(found: list[dict]) -> bool:
+    return any("audio_path" in g for g in found)
+
+
 def key(found: list[dict]) -> tuple:
     """Changes when a file does: the same references are read once."""
     paths = [p for group in found for p in group.values()]

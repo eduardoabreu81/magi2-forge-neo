@@ -168,6 +168,7 @@ def loras(p) -> list[dict]:
 
 
 REFINER_GB = 14
+FEW_STEPS = 12
 REFINED_TILE = 512
 
 
@@ -349,6 +350,9 @@ def postprocess(p, processed) -> None:
     except Exception as error:
         print(f"[MAGI-2] {error}")
         processed.comments += f"MAGI-2: {error}\n"
+    if request.sound and request.steps < FEW_STEPS and references.has_sound(p.magi2_references):
+        processed.comments += (f"A reference sound with {request.steps} steps often gives a metallic voice. Use 16 steps without the fast LoRA "
+                               "for a clean one.\n")
     end = prompts.caption_seconds(p.magi2_written) or prompt_seconds(p.prompts[0])
     if end > request.seconds + 0.5:
         processed.comments += (f"The prompt speaks of {end:g} seconds and the video has {request.seconds:.1f}. "
