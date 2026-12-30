@@ -1,6 +1,7 @@
 """Recognizes a MAGI-2 checkpoint by its header and finds the files that go with it."""
 
 import functools
+import importlib.util
 import json
 import os
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from .engine import paths
 
 MARKERS = ("pre_adapter.video_embedder.weight", "pre_adapter.audio_embedder.weight", "block.layers.0.attention.q_norm.weight")
 ENTROPACK = ".ep_slab_"
+ENTROPACK_PACKAGES = ("entropack", "dahuffman", "cupy")  # installed by install.py
 EXPERTS = ".mlp.moe_mlp.W_down"
 
 TEXT_ENCODER = "qwen3.5_27b_w4a8_int.safetensors"
@@ -18,6 +20,8 @@ VIDEO_DECODER = "turbo_vae"
 SOUND_DECODER = "ear_vae"
 IMAGE_ENCODER = "Wan2.2_VAE.pth"
 SOUND_STATS = "audio_latent_stats.safetensors"
+REFINER = "magi2_refiner"
+REFINER_LORA = "refiner_w1t7_1step_r128/adapters.pt"
 
 
 @functools.lru_cache(maxsize=512)
@@ -46,11 +50,23 @@ def check_experts(path) -> None:
     stat = os.stat(path)
     names = _names(str(path), stat.st_size, stat.st_mtime)
     if any(ENTROPACK in name for name in names):
-        raise Magi2Error(f"{Path(path).name} is an EntroPack file, which this extension does not read. "
-                         "Use magi2_qtip_2bit, magi2_qtip_15_mix or magi2_w4a8_int.")
+        check_entropack(Path(path).name)
+        return
     if not any(EXPERTS in name for name in names):
         raise Magi2Error(f"{Path(path).name} has no experts inside: they come in separate files, which this extension does not read. "
                          "Use magi2_qtip_2bit, magi2_qtip_15_mix or magi2_w4a8_int.")
+
+
+def check_entropack(name: str) -> None:
+    import torch
+
+    if not torch.version.cuda:
+        raise Magi2Error(f"{name} is an EntroPack file, which only an NVIDIA card can unpack. "
+                         "Use magi2_qtip_2bit, magi2_qtip_15_mix or magi2_w4a8_int.")
+    missing = [p for p in ENTROPACK_PACKAGES if importlib.util.find_spec(p) is None]
+    if missing:
+        raise Magi2Error(f"{name} is an EntroPack file and needs the Python packages {', '.join(missing)}. Restart Forge Neo: "
+                         "they are installed at startup when a file with entropack in its name is in the checkpoint folder.")
 
 
 @dataclass(frozen=True)
@@ -110,6 +126,24 @@ def find_components(checkpoint, selected=()) -> Components:
     except FileNotFoundError:
         stats = None
     return Components(text, _preferred(turbo, VIDEO_DECODER), _preferred(ear, SOUND_DECODER), stats, _preferred(wan, IMAGE_ENCODER))
+
+
+def find_refiner() -> tuple[Path | None, Path | None]:
+    """The refiner of MAGI-2 Preview and the LoRA that lets it work in one step, by the names they were published with."""
+    from .engine import refiner
+
+    found = refiner._found()
+    model = next((p for n, p in found.items() if not refiner._is_adapter(n) and p.name == REFINER), None)
+    lora = next((p for n, p in found.items() if n.endswith(REFINER_LORA)), None)
+    return model, lora
+
+
+def require_refiner() -> tuple[Path, Path]:
+    model, lora = find_refiner()
+    if model is None or lora is None:
+        missing = [n for n, p in ((f"{REFINER}/", model), (REFINER_LORA, lora)) if p is None]
+        raise Magi2Error(f"The refiner needs these files in models/magi2: {', '.join(missing)}. Download them or turn Refine off.")
+    return model, lora
 
 
 def lora_path(name: str) -> Path:

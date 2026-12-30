@@ -40,11 +40,12 @@ class Script(scripts.Script):
     def ui(self, is_img2img):
         panel = ui.Panel(is_img2img)
         self.infotext_fields = [(panel.fps, lambda d: float(d["MAGI-2 FPS"]) if "MAGI-2 FPS" in d else None), (panel.sound, "MAGI-2 Sound"),
-                                (panel.smooth, lambda d: "MAGI-2 Smooth" in d if "MAGI-2 Frames" in d else None)]
+                                (panel.smooth, lambda d: "MAGI-2 Smooth" in d if "MAGI-2 Frames" in d else None),
+                                (panel.refine, lambda d: "MAGI-2 Refine" in d if "MAGI-2 Frames" in d else None)]
         return panel.inputs
 
-    def before_process(self, p, fps=None, sound=True, smooth=False, *args):
-        integration.before_process(p, fps, sound, smooth)
+    def before_process(self, p, fps=None, sound=True, smooth=False, refine=False, *args):
+        integration.before_process(p, fps, sound, smooth, refine)
 
     def process(self, p, *args):
         integration.process(p)
@@ -54,6 +55,8 @@ class Script(scripts.Script):
 
 
 def settings():
+    shared.opts.add_option("magi2_keep_in_ram", shared.OptionInfo(False, "Keep the model in RAM between videos", section=("magi2", "MAGI-2")).info(
+        "the next video starts sooner; the RAM stays in use until you generate with another model"))
     shared.opts.add_option("magi2_ffmpeg_path", shared.OptionInfo("", "FFmpeg executable (empty = automatic)", section=("magi2", "MAGI-2")))
 
 

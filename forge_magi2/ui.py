@@ -81,12 +81,15 @@ def describe(checkpoint, modules) -> tuple[str, str]:
         files.check_experts(path)
     except Magi2Error as error:
         return html.escape(str(error)), ""
+    refiner = files.find_refiner()
     selected = [main_entry.module_list.get(m.replace("\\", "/").rsplit("/", 1)[-1], m) for m in modules or []]
     found = files.find_components(path, selected)
     lines = []
     for name, (label, wanted) in found.LABELS.items():
         value = getattr(found, name)
         lines.append(f"**{label}:** " + (html.escape(value.name) if value else f"missing, `{wanted}`"))
+    absent = [f"`{n}`" for n, p in zip((f"{files.REFINER}/", files.REFINER_LORA), refiner) if p is None]
+    lines.append("**Refiner, optional:** " + (f"missing, {' and '.join(absent)}" if absent else html.escape(refiner[0].name)))
     missing = found.missing(first_frame=False)
     if missing:
         return "Put these files in `models/magi2`: " + ", ".join(f"`{m}`" for m in missing), "  \n".join(lines)
@@ -103,6 +106,7 @@ class Panel:
             with gr.Row():
                 self.fps = gr.Radio([(f"{f:g}", f) for f in FPS], value=DEFAULT_FPS, label="FPS", elem_id=f"{self.tab}_magi2_fps")
                 self.smooth = gr.Checkbox(value=False, label="Smooth to 25 FPS", elem_id=f"{self.tab}_magi2_smooth")
+                self.refine = gr.Checkbox(value=False, label="Refine to 2x size and 25 FPS", elem_id=f"{self.tab}_magi2_refine")
                 self.sound = gr.Checkbox(value=True, label="Include sound", elem_id=f"{self.tab}_magi2_sound")
             self.status = gr.Markdown("", elem_id=f"{self.tab}_magi2_status")
             with gr.Accordion("Files", open=False):
@@ -111,7 +115,7 @@ class Panel:
 
     @property
     def inputs(self):
-        return [self.fps, self.sound, self.smooth]  # the order of integration.before_process
+        return [self.fps, self.sound, self.smooth, self.refine]  # the order of integration.before_process
 
     @property
     def needed(self):
@@ -180,7 +184,9 @@ class Panel:
         for event in (checkpoint.change, modules.change):
             event(update, inputs=inputs, outputs=outputs, **quiet)
         frames.change(length, inputs=[frames, self.fps, self.saved, checkpoint, preset], outputs=[frames, duration, self.saved], **quiet)
-        self.fps.change(lambda fps: gr.update(visible=fps == DEFAULT_FPS), inputs=[self.fps], outputs=[self.smooth], **quiet)
+        for control in (self.fps, self.refine):  # the refiner makes the frames in between too
+            control.change(lambda fps, refine: (gr.update(visible=fps == DEFAULT_FPS and not refine), gr.update(visible=fps == DEFAULT_FPS)),
+                           inputs=[self.fps, self.refine], outputs=[self.smooth, self.refine], **quiet)
         self.fps.change(limit, inputs=[frames, self.fps, self.saved], outputs=[frames, duration], **quiet)
         gr.context.Context.root_block.load(update, inputs=inputs, outputs=outputs, **quiet)
         self.bound = True

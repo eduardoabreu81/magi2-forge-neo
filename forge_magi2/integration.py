@@ -6,6 +6,7 @@ first frame as its image, and the MP4 goes to its folder for videos.
 """
 
 import functools
+import sys
 import uuid
 from pathlib import Path
 
@@ -50,7 +51,7 @@ def validate(p) -> None:
             raise Magi2Error("MAGI-2 does not have the latent upscale resize mode. Choose another one.")
 
 
-def before_process(p, fps=None, sound=True, smooth=False) -> None:
+def before_process(p, fps=None, sound=True, smooth=False, refine=False) -> None:
     """Before Forge loads the model. Forge logs and swallows what a script raises, so an error waits for init, which
     Forge calls itself."""
     for name in REPLACED:
@@ -59,9 +60,10 @@ def before_process(p, fps=None, sound=True, smooth=False) -> None:
     p.magi2_note = ""
     info = select(p)
     if info is None:
+        release()
         return
     try:
-        prepare(p, info, fps, sound, smooth)
+        prepare(p, info, fps, sound, smooth, refine)
     except Magi2Error as error:
         print(f"[MAGI-2] {error}")
 
@@ -71,7 +73,14 @@ def before_process(p, fps=None, sound=True, smooth=False) -> None:
         p.init = stop
 
 
-def prepare(p, info, fps, sound, smooth) -> None:
+def release() -> None:
+    """Another model is going to work: the experts kept in RAM make room for it."""
+    kept = sys.modules.get(f"{__package__}.engine.kept_ram")
+    if kept is not None and kept.held():
+        kept.drop()
+
+
+def prepare(p, info, fps, sound, smooth, refine) -> None:
     from modules import shared
 
     from .contracts import DEFAULT_FPS
@@ -80,12 +89,14 @@ def prepare(p, info, fps, sound, smooth) -> None:
     first_frame = is_img2img(p)
     asked = p.width, p.height, p.batch_size
     request = Request(width=p.width, height=p.height, frames=p.batch_size, fps=fps or DEFAULT_FPS, sound=bool(sound),
-                      sampler=p.sampler_name or "Euler", steps=p.steps, smooth=smooth)
+                      sampler=p.sampler_name or "Euler", steps=p.steps, smooth=smooth, refine=refine)
     selected = getattr(p, "override_settings", {}).get("forge_additional_modules", shared.opts.forge_additional_modules) or []
     components = files.find_components(info.filename, selected).require(first_frame)
     media.find_ffmpeg(getattr(shared.opts, "magi2_ffmpeg_path", ""))
     if request.smooth:
         smoother_file()  # downloaded now, and not after minutes of work
+    if request.refine:
+        files.require_refiner()
 
     p.width, p.height, p.batch_size, p.sampler_name = request.width, request.height, 1, request.sampler
     if asked != (request.width, request.height, request.frames):
@@ -107,6 +118,8 @@ def process(p) -> None:
     p.extra_generation_params.update({"MAGI-2 Frames": request.frames, "MAGI-2 FPS": f"{request.fps:g}", "MAGI-2 Sound": request.sound})
     if request.smooth:
         p.extra_generation_params["MAGI-2 Smooth"] = True
+    if request.refine:
+        p.extra_generation_params["MAGI-2 Refine"] = True
 
 
 def init(p, *args) -> None:
@@ -137,13 +150,17 @@ def loras(p) -> list[dict]:
     return found
 
 
-def ram_cache_gb() -> float:
+REFINER_GB = 14
+
+
+def ram_cache_gb(reserved: float = 0.0) -> float:
     """RAM for the experts that were already read. Of what is free now, 20 GB or 22% stay free for everything else. The
-    engine's own reading knows the limit of a container, where the system shows the memory of the whole server."""
+    engine's own reading knows the limit of a container, where the system shows the memory of the whole server, and counts
+    the experts kept from the last video as free."""
     from .engine.w4a8_ops import _mem_available_bytes
 
     free = (_mem_available_bytes() or 0) / 2**30
-    return max(0.0, free - max(20.0, 0.22 * free))
+    return max(0.0, free - max(20.0, 0.22 * free) - reserved)
 
 
 def sample(p, *args, **kwargs):
@@ -176,7 +193,9 @@ def generate(p, request: Request) -> torch.Tensor:
     prompt = p.prompts[0].strip()  # Forge leaves the space before a <lora:...>, and it would be one more token
     key = prompt, str(components.text_encoder)
     if engine.prompt is None or engine.prompt[0] != key:
-        engine.prompt = key, pipeline.encode_text(components.text_encoder, prompt, code)
+        engine.prompt, engine.plain_prompt = (key, pipeline.encode_text(components.text_encoder, prompt, code)), None
+    if request.refine and engine.plain_prompt is None:
+        engine.plain_prompt = pipeline.encode_plain(components.text_encoder, [engine.prompt[1]["prompt"]], code)
     pipeline.check_interrupted()
 
     first_frame = None
@@ -196,14 +215,19 @@ def generate(p, request: Request) -> torch.Tensor:
         if shared.opts.live_previews_enable:
             state.assign_current_image(pipeline._latent_preview_rgb(clean[:, clean.shape[1] // 2]))
 
-    bundle = {"model_path": engine.path, "code_dir": code, "swap": pipeline.SwapConfig(ram_cache_gb=ram_cache_gb()), "loras": adapters or None}
+    keep = bool(getattr(shared.opts, "magi2_keep_in_ram", False))
+    swap = pipeline.SwapConfig(ram_cache_gb=ram_cache_gb(REFINER_GB if keep and request.refine else 0), keep_in_ram=keep)
+    bundle = {"model_path": engine.path, "code_dir": code, "swap": swap, "loras": adapters or None}
     samples = pipeline.sample_latents(bundle, engine.prompt[1], request.width, request.height, request.seconds, request.fps, request.steps, 8,
                                       int(p.seeds[0]), first_frame=first_frame, sampler_name=SAMPLERS[request.sampler],
                                       progress_cb=progress, film_cb=preview)
 
+    if request.refine:
+        samples = refined(p, request, samples, engine.plain_prompt)
+
     state.textinfo = "MAGI-2: decoding the video and the sound"
     frames, audio, _ = pipeline.decode_samples(samples, components.video_decoder, components.sound_decoder, tile_size=-1)
-    frames = frames[:request.frames]  # at 25 FPS the engine repeats the last one
+    frames = frames[:2 * request.frames - 1 if request.refine else request.frames]  # at 25 FPS the engine repeats the last one
     first = frames[0].permute(2, 0, 1).float().cpu()
     pixels = frames.clamp(0, 1).mul(255).round().to(torch.uint8).cpu().numpy()
     sound = audio["waveform"][0].float().cpu().numpy() if request.sound else None
@@ -213,6 +237,39 @@ def generate(p, request: Request) -> torch.Tensor:
     p.magi2_result = pixels, sound, int(audio["sample_rate"])
     state.textinfo = None
     return first
+
+
+def refined(p, request: Request, samples: dict, texts: list) -> dict:
+    """About twice the size and twice the frames, redrawn in one step. The clip is ready at this point: when the refiner
+    fails, it is decoded as it is."""
+    from modules import shared
+
+    from .engine import pipeline, refiner
+
+    device, state = pipeline.get_device(), shared.state
+    weights = None
+
+    def tick(layer):
+        pipeline.check_interrupted()
+        state.textinfo = f"MAGI-2: refining, {layer + 1} of {refiner.LAYERS}"
+
+    state.textinfo = "MAGI-2: loading the refiner"
+    try:
+        pipeline.free_memory(device, unload_models=True)
+        weights = refiner.load(*map(str, files.require_refiner()), device)
+        width, height = refiner.trained_size(request.width, request.height)
+        return refiner.refine(samples, texts, weights, width, height, int(p.seeds[0]), device, tick)
+    except host.Interrupted:
+        raise
+    except Exception as error:
+        print(f"[MAGI-2] the video was not refined: {error}")
+        request.refine = False
+        p.extra_generation_params.pop("MAGI-2 Refine", None)
+        p.magi2_note = f"MAGI-2: the video was not refined: {error}\n"
+        return samples
+    finally:
+        del weights
+        pipeline.free_memory(device, unload_models=False)
 
 
 def smoother_file() -> Path:

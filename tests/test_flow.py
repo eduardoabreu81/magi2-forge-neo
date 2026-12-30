@@ -33,6 +33,8 @@ class RequestTest(unittest.TestCase):
 
     def test_smooth(self):
         self.assertEqual([Request(fps=f, smooth=s).video_fps for f, s in ((12.5, False), (12.5, True), (25, True))], [12.5, 25, 25])
+        both, late = Request(smooth=True, refine=True), Request(fps=25, refine=True)
+        self.assertEqual((both.refine, both.smooth, both.video_fps, late.refine), (True, False, 25, False))
 
     def test_prompt_seconds(self):
         self.assertEqual(prompt_seconds("Shot 1, 0 to 4 seconds: he runs. Shot 2, 4 to 7.5 seconds: a 1990s car and an 80s song, 30 meters away."), 7.5)
@@ -148,16 +150,33 @@ class FilesTest(unittest.TestCase):
             for name, entry in headers.items():
                 with self.subTest(name):
                     path = header_only(Path(folder) / name, entry["tensors"])
-                    self.assertEqual(files.is_magi2(path), name.startswith("magi2"))
+                    self.assertEqual(files.is_magi2(path), name.startswith(("magi2", "entropack")))
             bare = {k: v for k, v in headers["magi2_qtip_2bit.safetensors"]["tensors"].items() if ".moe_mlp." not in k}
             path = header_only(Path(folder) / "magi2_lf_non_moe.safetensors", bare)
             with self.assertRaisesRegex(Magi2Error, "no experts inside"):
                 files.check_experts(path)
-            packed = bare | {"block.layers.10.mlp.moe_mlp.W_down.ep_slab_000": ["U8", [8]]}
-            path = header_only(Path(folder) / "entropack_2b_unified.safetensors", packed)
-            self.assertTrue(files.is_magi2(path))
-            with self.assertRaisesRegex(Magi2Error, "EntroPack"):
-                files.check_experts(path)
+            files.check_experts(Path(folder) / "magi2_qtip_2bit.safetensors")
+
+            packed = Path(folder) / "entropack_2b_unified.safetensors"
+            for cuda, found, words in ((None, True, "only an NVIDIA card"), ("13.4", None, "needs the Python packages entropack, dahuffman, cupy")):
+                with self.subTest(words), mock.patch("torch.version.cuda", cuda), \
+                        mock.patch("importlib.util.find_spec", lambda name, found=found: found), self.assertRaisesRegex(Magi2Error, words):
+                    files.check_experts(packed)
+            with mock.patch("torch.version.cuda", "13.4"), mock.patch("importlib.util.find_spec", lambda name: True):
+                files.check_experts(packed)
+
+    def test_finds_the_refiner(self):
+        from forge_magi2 import files, host
+
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(type(host.folder_paths), "get_folder_paths", lambda self, category: [str(Path(folder) / category)]):
+            with self.assertRaisesRegex(Magi2Error, "magi2_refiner/, refiner_w1t7_1step_r128/adapters.pt"):
+                files.require_refiner()
+            model, lora = Path(folder) / "magi2" / files.REFINER, Path(folder) / "magi2" / files.REFINER_LORA
+            for file in (model / "model-00001-of-00003.safetensors", lora):
+                file.parent.mkdir(parents=True)
+                file.write_bytes(b"")
+            self.assertEqual(files.require_refiner(), (model, lora))
 
 
 @unittest.skipUnless(forge_env.FORGE, "needs a Forge Neo checkout")
@@ -209,8 +228,13 @@ class FlowTest(unittest.TestCase):
                                            sampling_step=0, sampling_steps=0, seen=[])
         self.state.assign_current_image = lambda image: (self.state.seen.append(image), setattr(self.state, "current_image", image))
         opts = types.SimpleNamespace(live_previews_enable=True, img2img_background_color="#ffffff", outdir_samples="", outdir_videos=str(self.folder / "out"), sd_model_checkpoint="tiny",
+                                     magi2_keep_in_ram=False,
                                      forge_additional_modules=[], magi2_ffmpeg_path="")
-        self.encoded, self.engine.prompt = [], None
+        self.encoded, self.plain, self.engine.prompt = [], [], None
+
+        def encode_plain(path, prompts, code):
+            self.plain += prompts
+            return [torch.zeros(5, self.tiny.TEXT_DIM)]
 
         def encode_text(path, prompt, code):
             self.encoded.append(prompt)
@@ -219,7 +243,7 @@ class FlowTest(unittest.TestCase):
 
         info = types.SimpleNamespace(filename=str(self.engine.path))
         for patch in (mock.patch.object(self.shared, "state", self.state), mock.patch.object(self.shared, "opts", opts),
-                      mock.patch.object(self.pipeline, "encode_text", encode_text),
+                      mock.patch.object(self.pipeline, "encode_text", encode_text), mock.patch.object(self.pipeline, "encode_plain", encode_plain),
                       mock.patch.object(self.integration, "select", lambda p: info),
                       mock.patch.object(self.integration.files, "find_components", lambda *a: self.components),
                       mock.patch.object(self.integration, "is_img2img", lambda p: hasattr(p, "init_images"))):
@@ -232,8 +256,8 @@ class FlowTest(unittest.TestCase):
                       cfg_scale=7.0, scheduler="Simple", script_args=())
         return types.SimpleNamespace(**values | extra)
 
-    def generate(self, p, fps=12.5, sound=True, smooth=False):
-        self.integration.before_process(p, fps, sound, smooth)
+    def generate(self, p, fps=12.5, sound=True, smooth=False, refine=False):
+        self.integration.before_process(p, fps, sound, smooth, refine)
         self.integration.process(p)
         with torch.inference_mode():  # as Forge calls them
             p.init([], [], [])
@@ -301,6 +325,48 @@ class FlowTest(unittest.TestCase):
                 self.assertEqual("MAGI-2 Smooth" in p.extra_generation_params, fps == 25)
                 self.assertIn(words, processed.comments)
 
+    def test_refine(self):
+        """The network is replaced here: it changes nothing. The size, the frames, the sound and a failure are the real ones."""
+        from forge_magi2.engine import refiner
+
+        def broken(*args, **kwargs):
+            raise RuntimeError("out of memory")
+
+        for predict, size, count, fps, words in ((lambda x, *a, **k: torch.zeros_like(x), 128, 17, 25, "Video saved"),
+                                                 (broken, 64, 9, 12.5, "not refined: out of memory")):
+            with self.subTest(words), mock.patch.object(self.integration.files, "require_refiner", lambda: (Path("a"), Path("b"))), \
+                    mock.patch.object(refiner, "load", lambda *a: ([{}] * refiner.LAYERS, {})), mock.patch.object(refiner, "predict", predict), \
+                    mock.patch.object(self.integration.media, "export_video", return_value="clip.mp4") as spy:
+                p = self.processing()
+                images, processed = self.generate(p, smooth=True, refine=True)
+                self.assertEqual(spy.call_args.args[0].shape, (count, size, size, 3))
+                self.assertEqual(tuple(images[0].shape), (3, size, size))
+                self.assertEqual(spy.call_args.kwargs["fps"], fps)
+                self.assertAlmostEqual(spy.call_args.args[1].shape[-1] / 44100, 9 / 12.5, delta=0.05)
+                self.assertEqual("MAGI-2 Refine" in p.extra_generation_params, fps == 25)
+                self.assertIn(words, processed.comments)
+        self.assertEqual(self.plain, ["a red kite"])  # read once for both
+
+    def test_refiner_files_are_checked_before_the_work(self):
+        p = self.processing()
+        with mock.patch.object(self.integration.files, "require_refiner", side_effect=Magi2Error("The refiner needs these files")):
+            self.integration.before_process(p, 12.5, True, False, True)
+        with self.assertRaisesRegex(Magi2Error, "The refiner needs"):
+            p.init([], [], [])
+
+    def test_model_stays_in_ram_until_another_one_works(self):
+        from forge_magi2.engine import kept_ram
+
+        for keep in (True, False):
+            self.shared.opts.magi2_keep_in_ram = keep
+            with self.subTest(keep), mock.patch.object(self.pipeline, "sample_latents", wraps=self.pipeline.sample_latents) as spy:
+                self.generate(self.processing())
+                self.assertEqual((spy.call_args.args[0]["swap"].keep_in_ram, kept_ram.KEEP), (keep, keep))
+        kept_ram._packs["model", 2] = {"gu_q": torch.zeros(8)}
+        with mock.patch.object(self.integration, "select", lambda p: None):
+            self.integration.before_process(self.processing())
+        self.assertEqual(kept_ram.held(), 0)
+
     def test_interrupt(self):
         p = self.processing()
         assign = self.state.assign_current_image
@@ -335,6 +401,7 @@ class FlowTest(unittest.TestCase):
         for free, cache in ((None, 0), (16, 0), (30, 10), (175, 136.5)):
             with self.subTest(free), mock.patch.object(w4a8_ops, "_mem_available_bytes", lambda free=free: free and free * 2**30):
                 self.assertAlmostEqual(self.integration.ram_cache_gb(), cache)
+                self.assertAlmostEqual(self.integration.ram_cache_gb(14), max(0, cache - 14))
 
     def test_long_timeline_is_noticed(self):
         _, processed = self.generate(self.processing(prompts=["Shot 1, 0 to 9 seconds: rain"]))
