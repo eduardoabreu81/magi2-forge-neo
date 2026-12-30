@@ -14,6 +14,7 @@
 - **MAGI-2 preset** - Euler, 16 steps, 640x352
 - **Frames** - takes the place of Batch Size when a MAGI-2 checkpoint is selected: 125 frames are 10 seconds at 12.5 FPS, and the longest video has 30 seconds
 - **FPS** 12.5 or 25, and **Include sound** for a silent video
+- **Smooth to 25 FPS** - at 12.5 FPS, [RIFE](https://github.com/hzwer/Practical-RIFE) draws a frame between every two, much faster than making them with MAGI-2. Cuts between scenes are found and kept clean. Its file (23 MB) is downloaded the first time. Very fast gestures can show a smear for one frame
 - **Samplers** - Euler, Heun, DPM++ 2M and LCM. MAGI-2 brings its own schedule and does not use CFG or the negative prompt
 - **LoRAs** with the usual `<lora:name:1>`. With the DMD2 LoRA, 6 steps are enough
 - **Any memory size** - the model stays on the disk and is read while the video is made, with as much of it in VRAM and RAM as fits
@@ -50,6 +51,7 @@ The files are found by name: nothing has to be selected in **VAE / Text Encoder*
 | `forge_magi2/host.py` | What the engine needs from Forge Neo: memory, folders, FFmpeg and Interrupt |
 | `forge_magi2/text_encoder.py` | The Qwen3.5-27B prompt encoder on Forge Neo's own Qwen3.5 code |
 | `forge_magi2/model.py`, `integration.py`, `ui.py` | MAGI-2 as Forge's loaded model, behind its Generate button, and the panel |
+| `forge_magi2/rife` | Smooth to 25 FPS: the RIFE 4.25 network and the search for cuts |
 | `tests` | CPU tests against the original nodes, with tiny random models |
 
 ## Tests
@@ -65,4 +67,5 @@ python -m unittest discover -s tests
 - **[Sand AI](https://github.com/SandAI-org/MAGI-2)** - MAGI-2 and its inference code. Copyright © 2026 SANDAI PTE. LIMITED. All rights reserved.
 - **[alisson-anjos](https://github.com/alisson-anjos/MAGI-2-ComfyUI)** - the ComfyUI nodes this engine comes from, and the smaller [model files](https://huggingface.co/Alissonerdx/MAGI-2-ComfyUI)
 - **[Qwen](https://huggingface.co/Qwen/Qwen3.5-27B)** - the Qwen3.5-27B text encoder and its tokenizer (Apache 2.0)
+- **[hzwer](https://github.com/hzwer/Practical-RIFE)** - RIFE 4.25 ([MIT](forge_magi2/rife/LICENSE)), in the [safetensors file](https://huggingface.co/Comfy-Org/Frame-Interpolation) of Comfy-Org
 - Turbo-VAED, Wan2.2 VAE and εar-VAE: see the [third-party licenses](forge_magi2/engine/native/licenses/THIRD_PARTY_LICENSES.md)

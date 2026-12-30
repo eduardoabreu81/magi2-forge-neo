@@ -102,6 +102,7 @@ class Panel:
             start_hidden(self.accordion)
             with gr.Row():
                 self.fps = gr.Radio([(f"{f:g}", f) for f in FPS], value=DEFAULT_FPS, label="FPS", elem_id=f"{self.tab}_magi2_fps")
+                self.smooth = gr.Checkbox(value=False, label="Smooth to 25 FPS", elem_id=f"{self.tab}_magi2_smooth")
                 self.sound = gr.Checkbox(value=True, label="Include sound", elem_id=f"{self.tab}_magi2_sound")
             self.status = gr.Markdown("", elem_id=f"{self.tab}_magi2_status")
             with gr.Accordion("Files", open=False):
@@ -110,7 +111,7 @@ class Panel:
 
     @property
     def inputs(self):
-        return [self.fps, self.sound]  # the order of integration.before_process
+        return [self.fps, self.sound, self.smooth]  # the order of integration.before_process
 
     @property
     def needed(self):
@@ -179,6 +180,7 @@ class Panel:
         for event in (checkpoint.change, modules.change):
             event(update, inputs=inputs, outputs=outputs, **quiet)
         frames.change(length, inputs=[frames, self.fps, self.saved, checkpoint, preset], outputs=[frames, duration, self.saved], **quiet)
+        self.fps.change(lambda fps: gr.update(visible=fps == DEFAULT_FPS), inputs=[self.fps], outputs=[self.smooth], **quiet)
         self.fps.change(limit, inputs=[frames, self.fps, self.saved], outputs=[frames, duration], **quiet)
         gr.context.Context.root_block.load(update, inputs=inputs, outputs=outputs, **quiet)
         self.bound = True

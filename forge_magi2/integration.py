@@ -50,17 +50,18 @@ def validate(p) -> None:
             raise Magi2Error("MAGI-2 does not have the latent upscale resize mode. Choose another one.")
 
 
-def before_process(p, fps=None, sound=True) -> None:
+def before_process(p, fps=None, sound=True, smooth=False) -> None:
     """Before Forge loads the model. Forge logs and swallows what a script raises, so an error waits for init, which
     Forge calls itself."""
     for name in REPLACED:
         p.__dict__.pop(name, None)  # img2img's Batch tab uses the same object again
     p.magi2_request = p.magi2_result = None
+    p.magi2_note = ""
     info = select(p)
     if info is None:
         return
     try:
-        prepare(p, info, fps, sound)
+        prepare(p, info, fps, sound, smooth)
     except Magi2Error as error:
         print(f"[MAGI-2] {error}")
 
@@ -70,7 +71,7 @@ def before_process(p, fps=None, sound=True) -> None:
         p.init = stop
 
 
-def prepare(p, info, fps, sound) -> None:
+def prepare(p, info, fps, sound, smooth) -> None:
     from modules import shared
 
     from .contracts import DEFAULT_FPS
@@ -79,10 +80,12 @@ def prepare(p, info, fps, sound) -> None:
     first_frame = is_img2img(p)
     asked = p.width, p.height, p.batch_size
     request = Request(width=p.width, height=p.height, frames=p.batch_size, fps=fps or DEFAULT_FPS, sound=bool(sound),
-                      sampler=p.sampler_name or "Euler", steps=p.steps)
+                      sampler=p.sampler_name or "Euler", steps=p.steps, smooth=smooth)
     selected = getattr(p, "override_settings", {}).get("forge_additional_modules", shared.opts.forge_additional_modules) or []
     components = files.find_components(info.filename, selected).require(first_frame)
     media.find_ffmpeg(getattr(shared.opts, "magi2_ffmpeg_path", ""))
+    if request.smooth:
+        smoother_file()  # downloaded now, and not after minutes of work
 
     p.width, p.height, p.batch_size, p.sampler_name = request.width, request.height, 1, request.sampler
     if asked != (request.width, request.height, request.frames):
@@ -102,6 +105,8 @@ def process(p) -> None:
         return
     p.cfg_scale, p.scheduler = 1.0, SCHEDULE
     p.extra_generation_params.update({"MAGI-2 Frames": request.frames, "MAGI-2 FPS": f"{request.fps:g}", "MAGI-2 Sound": request.sound})
+    if request.smooth:
+        p.extra_generation_params["MAGI-2 Smooth"] = True
 
 
 def init(p, *args) -> None:
@@ -201,9 +206,38 @@ def generate(p, request: Request) -> torch.Tensor:
     first = frames[0].permute(2, 0, 1).float().cpu()
     pixels = frames.clamp(0, 1).mul(255).round().to(torch.uint8).cpu().numpy()
     sound = audio["waveform"][0].float().cpu().numpy() if request.sound else None
+    if request.smooth:
+        state.textinfo = "MAGI-2: smoothing the motion"
+        pixels = smoothed(p, request, pixels)
     p.magi2_result = pixels, sound, int(audio["sample_rate"])
     state.textinfo = None
     return first
+
+
+def smoother_file() -> Path:
+    from . import rife
+
+    return rife.weights(Path(host.folder_paths.models_dir) / "magi2")
+
+
+def smoothed(p, request: Request, pixels: np.ndarray) -> np.ndarray:
+    """Twice the frames. The video is ready at this point: when smoothing fails, it is saved as it is."""
+    from . import rife
+    from .engine import pipeline
+
+    device = pipeline.get_device()
+    try:
+        return rife.smooth(pixels, rife.load(smoother_file(), device), device, check=pipeline.check_interrupted)
+    except host.Interrupted:
+        raise
+    except Exception as error:
+        print(f"[MAGI-2] the video was not smoothed: {error}")
+        request.smooth = False
+        p.extra_generation_params.pop("MAGI-2 Smooth", None)
+        p.magi2_note = f"MAGI-2: the video was not smoothed: {error}\n"
+        return pixels
+    finally:
+        pipeline.free_memory(device, unload_models=False)
 
 
 def postprocess(p, processed) -> None:
@@ -218,7 +252,7 @@ def postprocess(p, processed) -> None:
         return
     try:
         processed.video_path = write(p, processed, request, *result)
-        processed.comments += f"Video saved to {processed.video_path}\n"
+        processed.comments += f"Video saved to {processed.video_path}\n{p.magi2_note}"
     except Exception as error:
         print(f"[MAGI-2] {error}")
         processed.comments += f"MAGI-2: {error}\n"
@@ -233,7 +267,7 @@ def write(p, processed, request: Request, pixels, sound, rate) -> str:
 
     infotext = processed.infotexts[0] if processed.infotexts else processed.info
     folder = Path(shared.opts.outdir_samples or shared.opts.outdir_videos)  # where Forge puts its own videos
-    return media.export_video(pixels, sound, folder / f"magi2-{int(p.all_seeds[0])}-{uuid.uuid4().hex[:8]}.mp4", fps=request.fps, rate=rate,
+    return media.export_video(pixels, sound, folder / f"magi2-{int(p.all_seeds[0])}-{uuid.uuid4().hex[:8]}.mp4", fps=request.video_fps, rate=rate,
                               ffmpeg=getattr(shared.opts, "magi2_ffmpeg_path", ""), infotext=infotext,
                               cancelled=lambda: shared.state.interrupted)
 

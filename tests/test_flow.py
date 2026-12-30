@@ -3,6 +3,7 @@
 import gzip
 import json
 import struct
+import sys
 import tempfile
 import types
 import unittest
@@ -30,6 +31,9 @@ class RequestTest(unittest.TestCase):
             with self.subTest(wrong), self.assertRaises(Magi2Error):
                 Request(**wrong)
 
+    def test_smooth(self):
+        self.assertEqual([Request(fps=f, smooth=s).video_fps for f, s in ((12.5, False), (12.5, True), (25, True))], [12.5, 25, 25])
+
     def test_prompt_seconds(self):
         self.assertEqual(prompt_seconds("Shot 1, 0 to 4 seconds: he runs. Shot 2, 4 to 7.5 seconds: a 1990s car and an 80s song, 30 meters away."), 7.5)
         self.assertEqual(prompt_seconds("A cat sleeps on 3 sofas."), 0)
@@ -56,6 +60,59 @@ class MediaTest(unittest.TestCase):
     def test_errors_reach_the_user(self):
         with tempfile.TemporaryDirectory() as folder, self.assertRaisesRegex(Magi2Error, "FFmpeg could not write"):
             media.export_video(np.zeros((2, 47, 63, 3), np.uint8), None, Path(folder) / "odd.mp4", fps=12.5)
+
+
+class SmoothTest(unittest.TestCase):
+    @staticmethod
+    def scene(seed: int, count: int) -> np.ndarray:
+        """A textured picture that slides 3 pixels per frame."""
+        noise = np.random.default_rng(seed).integers(0, 255, (24, 48, 3), np.uint8)
+        wide = np.asarray(Image.fromarray(noise).resize((384, 128), Image.Resampling.BICUBIC))
+        return np.stack([wide[:, 3 * i:3 * i + 192] for i in range(count)])
+
+    def test_a_frame_between_every_two_but_not_across_a_cut(self):
+        from forge_magi2 import rife
+
+        frames = np.concatenate([self.scene(1, 5), self.scene(2, 4)])
+        self.assertEqual(rife.cuts(frames), [5])
+        out = rife.smooth(frames, lambda a, b: (a + b) / 2, torch.device("cpu"))
+        self.assertEqual(out.shape, (18, 128, 192, 3))
+        np.testing.assert_array_equal(out[::2], frames)
+        for i in range(8):
+            middle = (frames[i].astype(int) + frames[i + 1]) / 2
+            with self.subTest(i):
+                if i == 4:
+                    np.testing.assert_array_equal(out[9], frames[4])  # the cut keeps the frame before it
+                else:
+                    self.assertLessEqual(np.abs(out[2 * i + 1] - middle).max(), 1)
+        np.testing.assert_array_equal(out[17], frames[8])
+
+    def test_network_takes_any_video_size(self):
+        from forge_magi2 import rife
+        from forge_magi2.rife.net import RIFE
+
+        torch.manual_seed(0)
+        model = RIFE().eval()
+        self.assertEqual(len(model.state_dict()), 158)  # as in the published file
+        frames = self.scene(3, 3)[:, :112, :176]
+        out = rife.smooth(frames, model, torch.device("cpu"))
+        self.assertEqual(out.shape, (6, 112, 176, 3))
+        self.assertFalse(np.array_equal(out[1], frames[0]))
+
+    def test_failed_download_says_what_to_do(self):
+        from forge_magi2 import rife
+
+        def damaged(url, path, progress):
+            Path(path).write_bytes(b"not the network")
+
+        def offline(url, path, progress):
+            raise OSError("no internet")
+
+        for download, words in ((damaged, "damaged"), (offline, "no internet")):
+            with self.subTest(words), tempfile.TemporaryDirectory() as folder, mock.patch("torch.hub.download_url_to_file", download):
+                with self.assertRaisesRegex(Magi2Error, f"{words}.*turn the option off"):
+                    rife.weights(Path(folder))
+                self.assertEqual(list(Path(folder).iterdir()), [])
 
 
 def header_only(path: Path, tensors: dict) -> str:
@@ -154,8 +211,8 @@ class FlowTest(unittest.TestCase):
                       cfg_scale=7.0, scheduler="Simple", script_args=())
         return types.SimpleNamespace(**values | extra)
 
-    def generate(self, p, fps=12.5, sound=True):
-        self.integration.before_process(p, fps, sound)
+    def generate(self, p, fps=12.5, sound=True, smooth=False):
+        self.integration.before_process(p, fps, sound, smooth)
         self.integration.process(p)
         with torch.inference_mode():  # as Forge calls them
             p.init([], [], [])
@@ -201,6 +258,27 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(p.magi2_image.size, (64, 64))
         self.assertEqual(tuple(spy.call_args.kwargs["first_frame"].shape), (48, 1, 4, 4))
         self.assertTrue(Path(processed.video_path).is_file())
+
+    def test_smooth(self):
+        """The smoothing itself is replaced here: twice the frames, the same length, and no video lost when it fails."""
+        def broken(*args, **kwargs):
+            raise RuntimeError("out of memory")
+
+        def twice(frames, *args, **kwargs):
+            return np.repeat(frames, 2, axis=0)
+
+        for run, fps, words in ((twice, 25, "Video saved"), (broken, 12.5, "not smoothed: out of memory")):
+            with self.subTest(words), mock.patch.dict("sys.modules"):
+                fake = types.SimpleNamespace(weights=lambda folder: Path("x"), load=lambda *a: None, smooth=run)
+                sys.modules["forge_magi2.rife"] = fake
+                with mock.patch.object(sys.modules["forge_magi2"], "rife", fake, create=True), \
+                        mock.patch.object(self.integration.media, "export_video", return_value="clip.mp4") as spy:
+                    p = self.processing()
+                    _, processed = self.generate(p, smooth=True)
+                self.assertEqual(spy.call_args.kwargs["fps"], fps)
+                self.assertEqual(len(spy.call_args.args[0]) / fps, 9 / 12.5)
+                self.assertEqual("MAGI-2 Smooth" in p.extra_generation_params, fps == 25)
+                self.assertIn(words, processed.comments)
 
     def test_interrupt(self):
         p = self.processing()

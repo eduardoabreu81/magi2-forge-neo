@@ -54,6 +54,7 @@ class Request:
     sound: bool = True
     sampler: str = "Euler"
     steps: int = STEPS
+    smooth: bool = False
 
     def __post_init__(self):
         self.width, self.height = align_size(self.width), align_size(self.height)
@@ -66,12 +67,18 @@ class Request:
         if self.frames > max_frames(self.fps):
             raise Magi2Error(f"MAGI-2 makes up to {MAX_SECONDS} seconds: {max_frames(self.fps)} frames at {self.fps:g} FPS, "
                              f"and Frames is {self.frames}.")
+        self.smooth = bool(self.smooth) and self.fps == DEFAULT_FPS  # at 25 FPS there is nothing to add
         if self.sampler not in SAMPLERS:
             raise Magi2Error(f"MAGI-2 does not have the sampler {self.sampler}. Choose {', '.join(SAMPLERS)}.")
 
     @property
     def seconds(self) -> float:
         return self.frames / self.fps
+
+    @property
+    def video_fps(self) -> float:
+        """The frame rate of the MP4: smoothing doubles the frames, and the length stays."""
+        return self.fps * 2 if self.smooth else self.fps
 
     @property
     def evaluations(self) -> int:

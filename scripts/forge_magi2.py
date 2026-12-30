@@ -39,11 +39,12 @@ class Script(scripts.Script):
 
     def ui(self, is_img2img):
         panel = ui.Panel(is_img2img)
-        self.infotext_fields = [(panel.fps, lambda d: float(d["MAGI-2 FPS"]) if "MAGI-2 FPS" in d else None), (panel.sound, "MAGI-2 Sound")]
+        self.infotext_fields = [(panel.fps, lambda d: float(d["MAGI-2 FPS"]) if "MAGI-2 FPS" in d else None), (panel.sound, "MAGI-2 Sound"),
+                                (panel.smooth, lambda d: "MAGI-2 Smooth" in d if "MAGI-2 Frames" in d else None)]
         return panel.inputs
 
-    def before_process(self, p, fps=None, sound=True, *args):
-        integration.before_process(p, fps, sound)
+    def before_process(self, p, fps=None, sound=True, smooth=False, *args):
+        integration.before_process(p, fps, sound, smooth)
 
     def process(self, p, *args):
         integration.process(p)
