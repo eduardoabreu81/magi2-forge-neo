@@ -48,7 +48,8 @@ class EngineTest(unittest.TestCase):
                 self.assertGreater(float((error < 0.05).float().mean()), 0.9)
 
     def test_decoded(self):
-        self.check("frames", "waveform", tolerance=1e-4)
+        self.check("waveform", tolerance=1e-4)
+        self.check("frames", tolerance=7e-3)  # decoded in bf16: its rounding depends on the CPU
 
     def test_first_frame_is_kept(self):
         self.assertTrue(torch.equal(self.found["i2v_video"][:, :1], self.found["first_frame"]))
