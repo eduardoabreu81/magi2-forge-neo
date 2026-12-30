@@ -308,6 +308,21 @@ class FlowTest(unittest.TestCase):
         _, processed = self.generate(self.processing(prompts=["Shot 1, 0 to 9 seconds: rain"]))
         self.assertIn("speaks of 9 seconds and the video has 0.7", processed.comments)
 
+    def test_prompts_are_not_read_in_groups(self):
+        """img2img's Batch tab prepares the prompts of the next images together in newer versions of Forge Neo."""
+        try:
+            from modules.conditioning_batch import ConditioningBatch
+        except ImportError:
+            self.skipTest("this Forge Neo does not group prompts")
+        p = self.processing(refiner_checkpoint_info=None)
+        self.integration.before_process(p, 12.5, True)
+        future = mock.Mock()
+        opts = types.SimpleNamespace(**dict.fromkeys(("CLIP_stop_at_last_layers", "emphasis"), 1))
+        with mock.patch.object(self.shared, "opts", opts):
+            ConditioningBatch([(future, 0)]).setup_conds(p)
+        self.assertIsNone(p.c)
+        future.setup_conds.assert_not_called()
+
     def test_direct_calls_explain_themselves(self):
         for call in (self.engine.get_learned_conditioning, self.engine.encode_first_stage, self.engine.decode_first_stage):
             with self.assertRaisesRegex(Magi2Error, "own panel"):

@@ -2,7 +2,7 @@
 
 The checkpoint has more than 100 GB and is read from the disk piece by piece while a video is made, so there is nothing
 to load: Forge gets a model that only knows where its files are. integration.py runs the engine in place of Forge's
-sampling, and the parts Forge expects of a model (UNet, VAE) are empty stand-ins.
+sampling, and the parts Forge expects of a model (UNet, text encoder, VAE) are empty stand-ins.
 """
 
 import functools
@@ -39,7 +39,10 @@ class Magi2Engine(ForgeDiffusionEngine):
         vae = SimpleNamespace(latent_channels=48, upscale_ratio=16, first_stage_model=None)
         super().__init__(config, {"vae": vae})
         unet = SimpleNamespace(model=SimpleNamespace(predictor=_Predictor(), diffusion_model=torch.nn.Identity()))
-        self.forge_objects = ForgeObjects(unet=unet, clip=None, vae=vae, clipvision=None)
+        # Forge encodes the prompts of several jobs together, unless something patches the text encoder. The engine reads
+        # each prompt by itself, so this stand-in says that it is patched
+        clip = SimpleNamespace(patcher=SimpleNamespace(object_patches={"magi2": True}, weight_wrapper_patches={}))
+        self.forge_objects = ForgeObjects(unet=unet, clip=clip, vae=vae, clipvision=None)
         self.forge_objects_original = self.forge_objects.shallow_copy()
         self.forge_objects_after_applying_lora = self.forge_objects.shallow_copy()
         self.is_magi2 = True
