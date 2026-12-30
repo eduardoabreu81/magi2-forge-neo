@@ -189,7 +189,7 @@ class FlowTest(unittest.TestCase):
         self.state.assign_current_image = lambda image: (self.state.seen.append(image), setattr(self.state, "current_image", image))
         opts = types.SimpleNamespace(live_previews_enable=True, img2img_background_color="#ffffff", outdir_samples="", outdir_videos=str(self.folder / "out"), sd_model_checkpoint="tiny",
                                      forge_additional_modules=[], magi2_ffmpeg_path="")
-        self.encoded = []
+        self.encoded, self.engine.prompt = [], None
 
         def encode_text(path, prompt, code):
             self.encoded.append(prompt)
@@ -303,6 +303,13 @@ class FlowTest(unittest.TestCase):
         p = self.processing(extra_network_data={"lora": [params]})
         with mock.patch.object(self.integration.files, "lora_path", lambda name: Path(f"{name}.safetensors")):
             self.assertEqual(self.integration.loras(p), [{"path": Path("dmd2_v3.safetensors"), "strength": 0.8, "skip_layers": "auto"}])
+
+    def test_ram_cache(self):
+        from forge_magi2.engine import w4a8_ops
+
+        for free, cache in ((None, 0), (16, 0), (30, 10), (175, 136.5)):
+            with self.subTest(free), mock.patch.object(w4a8_ops, "_mem_available_bytes", lambda free=free: free and free * 2**30):
+                self.assertAlmostEqual(self.integration.ram_cache_gb(), cache)
 
     def test_long_timeline_is_noticed(self):
         _, processed = self.generate(self.processing(prompts=["Shot 1, 0 to 9 seconds: rain"]))

@@ -138,11 +138,12 @@ def loras(p) -> list[dict]:
 
 
 def ram_cache_gb() -> float:
-    """RAM for the experts that were already read. 20 GB, or 22% of a larger memory, stay free for everything else."""
-    import psutil
+    """RAM for the experts that were already read. Of what is free now, 20 GB or 22% stay free for everything else. The
+    engine's own reading knows the limit of a container, where the system shows the memory of the whole server."""
+    from .engine.w4a8_ops import _mem_available_bytes
 
-    memory = psutil.virtual_memory()
-    return max(0.0, memory.available / 2**30 - max(20.0, 0.22 * memory.total / 2**30))
+    free = (_mem_available_bytes() or 0) / 2**30
+    return max(0.0, free - max(20.0, 0.22 * free))
 
 
 def sample(p, *args, **kwargs):
