@@ -3,7 +3,7 @@
 > **Extension for [Stable Diffusion WebUI Forge - Neo](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo)**, based on Sand AI's [MAGI-2](https://huggingface.co/sand-ai/MAGI-2), which makes video and stereo sound together.
 
 > [!Important]
-> **Work in progress.** Tested with the real model inside Forge Neo on one 48 GB NVIDIA card with 188 GB of RAM, on Linux. There, with the DMD2 LoRA and 6 steps, 5 seconds in 640x352 take about 1 minute and 40 seconds, and 5 seconds in 1920x1088 with the refiner about 5 and a half minutes. With the memory limited to that of a PC with a 12 GB card and 32 GB of RAM, a 5-second video used 8 GB of VRAM. The SSD of that machine was very fast (10 GB/s): a slower one takes longer.
+> **Work in progress.** Tested with the real model inside Forge Neo on one 48 GB NVIDIA card with 188 GB of RAM, on Linux. There, with the DMD2 LoRA and 6 steps, 5 seconds in 640x352 take about 1 minute and 40 seconds, and 5 seconds in 1920x1088 with the refiner about 5 and a half minutes. With the memory limited to that of a PC with a 12 GB card and 32 GB of RAM, a 5-second video used 8 GB of VRAM, and with an EntroPack file and the refiner 11.6 GB of VRAM and 24 GB of RAM. The SSD of that machine was very fast (10 GB/s): a slower one takes longer.
 
 > [!Warning]
 > **Non-commercial use only.** MAGI-2 and the code here that comes from it are under the [MAGI Model Community License](LICENSE), which also covers the videos you make and forbids training other models with them. Commercial use needs a written license from Sand AI. See also the [NOTICE](NOTICE).
