@@ -79,6 +79,16 @@ def mixes(frames: np.ndarray) -> dict[int, int]:
     return found
 
 
+def clean_cuts(frames: np.ndarray) -> tuple[np.ndarray, int]:
+    """The frames with a clean cut in the place of every mix, and how many were replaced."""
+    joined = mixes(frames)
+    if joined:
+        frames = frames.copy()
+        for mixed, clean in joined.items():
+            frames[mixed] = frames[clean]
+    return frames, len(joined)
+
+
 def weights(folder: Path) -> Path:
     """The file of the network (23 MB), downloaded the first time."""
     path = Path(folder) / FILE
@@ -113,11 +123,7 @@ def load(path: Path, device: torch.device):
 def smooth(frames: np.ndarray, model, device: torch.device, check=lambda: None) -> np.ndarray:
     """[T, H, W, 3] uint8 -> twice the frames. The last one is repeated, so the video keeps its length and its sound."""
     count, height, width = frames.shape[:3]
-    joined = mixes(frames)
-    if joined:
-        frames = frames.copy()
-        for mixed, clean in joined.items():
-            frames[mixed] = frames[clean]
+    frames, joined = clean_cuts(frames)
     pad = -width % 128, -height % 128
     scenes = set(cuts(frames))
     out = np.repeat(frames, 2, axis=0)  # every frame twice: what a cut and the end keep
@@ -136,5 +142,5 @@ def smooth(frames: np.ndarray, model, device: torch.device, check=lambda: None) 
         out[2 * i + 1] = middle.mul(255).round().byte().permute(1, 2, 0).cpu().numpy()
     print(f"[MAGI-2] smooth: {count} -> {len(out)} frames, {len(scenes)} cuts left as they are"
           + (f" (frames {', '.join(map(str, sorted(scenes)))})" if scenes else "")
-          + (f", {len(joined)} mixed frames between scenes replaced" if joined else ""))
+          + (f", {joined} mixed frames between scenes replaced" if joined else ""))
     return out

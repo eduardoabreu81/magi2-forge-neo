@@ -151,6 +151,7 @@ def loras(p) -> list[dict]:
 
 
 REFINER_GB = 14
+REFINED_TILE = 512
 
 
 def ram_cache_gb(reserved: float = 0.0) -> float:
@@ -230,6 +231,12 @@ def generate(p, request: Request) -> torch.Tensor:
     frames = frames[:2 * request.frames - 1 if request.refine else request.frames]  # at 25 FPS the engine repeats the last one
     first = frames[0].permute(2, 0, 1).float().cpu()
     pixels = frames.clamp(0, 1).mul(255).round().to(torch.uint8).cpu().numpy()
+    if request.refine:  # it doubles the frames across the cuts too
+        from . import rife
+
+        pixels, mixed = rife.clean_cuts(pixels)
+        if mixed:
+            print(f"[MAGI-2] refiner: {mixed} mixed frames between scenes replaced")
     sound = audio["waveform"][0].float().cpu().numpy() if request.sound else None
     if request.smooth:
         state.textinfo = "MAGI-2: smoothing the motion"
@@ -258,7 +265,9 @@ def refined(p, request: Request, samples: dict, texts: list) -> dict:
         pipeline.free_memory(device, unload_models=True)
         weights = refiner.load(*map(str, files.require_refiner()), device)
         width, height = refiner.trained_size(request.width, request.height)
-        return refiner.refine(samples, texts, weights, width, height, int(p.seeds[0]), device, tick)
+        larger = refiner.refine(samples, texts, weights, width, height, int(p.seeds[0]), device, tick)
+        # the size of the tiles was chosen for the smaller clip: decoded whole, this one fills the card and starts again
+        return {**larger, "recommended_tile_size": min(samples.get("recommended_tile_size") or REFINED_TILE, REFINED_TILE)}
     except host.Interrupted:
         raise
     except Exception as error:

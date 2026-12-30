@@ -99,6 +99,8 @@ class SmoothTest(unittest.TestCase):
                 frames = np.concatenate([a, np.stack(mixed), b])
                 self.assertEqual(rife.mixes(frames), {5 + i: 4 if s < 0.5 else 5 + len(shares) for i, s in enumerate(shares)})
                 out = rife.smooth(frames, lambda x, y: (x + y) / 2, torch.device("cpu"))
+                cleaned, count = rife.clean_cuts(frames)
+                self.assertEqual((count, rife.mixes(cleaned), len(cleaned)), (len(shares), {}, len(frames)))
                 for frame in out[9:10 + 2 * len(shares)]:
                     self.assertTrue(np.array_equal(frame, a[-1]) or np.array_equal(frame, b[0]))
         self.assertEqual(rife.mixes(np.concatenate([a, b])), {})  # a clean cut
@@ -327,6 +329,7 @@ class FlowTest(unittest.TestCase):
 
     def test_refine(self):
         """The network is replaced here: it changes nothing. The size, the frames, the sound and a failure are the real ones."""
+        from forge_magi2 import rife
         from forge_magi2.engine import refiner
 
         def broken(*args, **kwargs):
@@ -336,10 +339,15 @@ class FlowTest(unittest.TestCase):
                                                  (broken, 64, 9, 12.5, "not refined: out of memory")):
             with self.subTest(words), mock.patch.object(self.integration.files, "require_refiner", lambda: (Path("a"), Path("b"))), \
                     mock.patch.object(refiner, "load", lambda *a: ([{}] * refiner.LAYERS, {})), mock.patch.object(refiner, "predict", predict), \
+                    mock.patch.object(self.pipeline, "decode_samples", wraps=self.pipeline.decode_samples) as decode, \
+                    mock.patch("forge_magi2.rife.clean_cuts", wraps=rife.clean_cuts) as clean, \
                     mock.patch.object(self.integration.media, "export_video", return_value="clip.mp4") as spy:
                 p = self.processing()
                 images, processed = self.generate(p, smooth=True, refine=True)
+                self.assertEqual(clean.call_count, fps == 25)
                 self.assertEqual(spy.call_args.args[0].shape, (count, size, size, 3))
+                tile = decode.call_args.args[0]["recommended_tile_size"]
+                self.assertTrue(tile and tile <= 512 or fps == 12.5, tile)
                 self.assertEqual(tuple(images[0].shape), (3, size, size))
                 self.assertEqual(spy.call_args.kwargs["fps"], fps)
                 self.assertAlmostEqual(spy.call_args.args[1].shape[-1] / 44100, 9 / 12.5, delta=0.05)
