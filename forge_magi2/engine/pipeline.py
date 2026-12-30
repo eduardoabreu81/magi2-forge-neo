@@ -1,4 +1,4 @@
-# Modified for magi2-forge by tools/sync_engine.py: runs in Forge Neo instead of ComfyUI.
+# Modified for magi2-forge-neo by tools/sync_engine.py: runs in Forge Neo instead of ComfyUI.
 
 """Execution stages for MAGI-2 W4A8 streaming (shared by ComfyUI nodes and cli_test.py)."""
 

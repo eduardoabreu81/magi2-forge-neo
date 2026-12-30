@@ -1,4 +1,4 @@
-# Modified for magi2-forge by tools/sync_engine.py: runs in Forge Neo instead of ComfyUI.
+# Modified for magi2-forge-neo by tools/sync_engine.py: runs in Forge Neo instead of ComfyUI.
 
 """ComfyUI W4A8 ConvRot Triton grouped kernels, comfy_kitchen CUDA fallback, SDPA sinks, and pinned-RAM prefetch."""
 

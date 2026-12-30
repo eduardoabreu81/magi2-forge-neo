@@ -1,4 +1,4 @@
-# Modified for magi2-forge by tools/sync_engine.py: runs in Forge Neo instead of ComfyUI.
+# Modified for magi2-forge-neo by tools/sync_engine.py: runs in Forge Neo instead of ComfyUI.
 
 """Model auto-discovery and path resolution across ComfyUI's native folder_paths."""
 

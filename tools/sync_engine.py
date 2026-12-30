@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "forge_magi2" / "engine"
 SOURCE_URL = "https://github.com/alisson-anjos/MAGI-2-ComfyUI"
-NOTE = "# Modified for magi2-forge by tools/sync_engine.py: runs in Forge Neo instead of ComfyUI.\n"
+NOTE = "# Modified for magi2-forge-neo by tools/sync_engine.py: runs in Forge Neo instead of ComfyUI.\n"
 
 FILES = ("__init__", "attention", "card_memory", "clips", "entropack_kernels", "entropack_ops", "entropack_telemetry",
          "expert_kernels", "gate_budget", "head_stream", "int8_experts", "kept_ram", "kitchen", "local_attention",

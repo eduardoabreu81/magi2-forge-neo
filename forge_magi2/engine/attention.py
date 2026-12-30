@@ -1,4 +1,4 @@
-# Modified for magi2-forge by tools/sync_engine.py: runs in Forge Neo instead of ComfyUI.
+# Modified for magi2-forge-neo by tools/sync_engine.py: runs in Forge Neo instead of ComfyUI.
 
 """Optional MAGI-2 attention kernels with per-head softmax sinks."""
 from contextvars import ContextVar

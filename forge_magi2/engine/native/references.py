@@ -4,7 +4,7 @@
 #
 # Modified for MAGI-2-ComfyUI: bundled in backend/native with package-relative imports.
 #
-# Modified for magi2-forge by tools/sync_engine.py: runs in Forge Neo instead of ComfyUI.
+# Modified for magi2-forge-neo by tools/sync_engine.py: runs in Forge Neo instead of ComfyUI.
 
 """Reference media of a request: parsing, limits and the pixel / waveform preprocessing before the VAEs.
 
