@@ -4,6 +4,7 @@
 
 [![Forge Neo](https://img.shields.io/badge/Forge-Neo-blue)](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo)
 [![Gradio](https://img.shields.io/badge/Gradio-4.40-orange)](https://gradio.app/)
+[![Version](https://img.shields.io/badge/Version-0.1.0-brightgreen)](https://github.com/eduardoabreu81/magi2-forge-neo/releases)
 ![Status](https://img.shields.io/badge/Status-Work_in_progress-orange)
 [![License](https://img.shields.io/badge/License-MAGI_(non--commercial)-red)](LICENSE)
 
@@ -28,12 +29,29 @@ Generate **videos with stereo sound, up to 30 seconds long**, with Sand AI's **[
 
 ## 📋 Table of Contents
 
+- [What's New](#-whats-new)
 - [Features](#-features)
 - [Not supported](#-not-supported)
 - [Installation](#-installation)
 - [Recommended Settings](#%EF%B8%8F-recommended-settings)
 - [Tips](#-tips)
 - [Credits](#-credits)
+
+---
+
+## 🆕 What's New
+
+### v0.1.0 - Videos With Sound In Forge Neo
+
+- **Video and stereo sound together** - up to 30 seconds from a prompt or from a picture, with Forge's own Generate button
+- **References** - images, videos and sounds for a person, a place, a motion or a voice
+- **Refine to 2x size and 25 FPS** - 896x512 becomes 1920x1088, with new detail
+- **Smooth to 25 FPS** - twice the frames in little time, with clean cuts between scenes
+- **LoRAs** - with the DMD2 LoRA, 6 steps are enough
+- **Runs from the SSD** - the 482B model is read piece by piece, with as much in VRAM and RAM as fits
+- **Timelines with Regional Boxes** - write the shots and what each character does
+
+Non-commercial use only: see the [MAGI Model Community License](https://github.com/eduardoabreu81/magi2-forge-neo/blob/main/LICENSE).
 
 ---
 
