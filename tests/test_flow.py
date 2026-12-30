@@ -505,6 +505,13 @@ class FlowTest(unittest.TestCase):
                 self.assertAlmostEqual(self.integration.ram_cache_gb(), cache)
                 self.assertAlmostEqual(self.integration.ram_cache_gb(14), max(0, cache - 14))
 
+    def test_room_for_the_finished_video(self):
+        long = Request(width=896, height=512, frames=189, refine=True)
+        self.assertAlmostEqual(self.integration.video_gb(long), 2 * 1920 * 1088 * 378 * 12 / 2**30)
+        self.assertLess(self.integration.video_gb(Request()), 1)
+        frames = torch.rand(3, 8, 8, 3) * 1.2 - 0.1
+        np.testing.assert_array_equal(self.integration.to_pixels(frames), frames.clamp(0, 1).mul(255).round().to(torch.uint8).numpy())
+
     def test_long_timeline_is_noticed(self):
         _, processed = self.generate(self.processing(prompts=["Shot 1, 0 to 9 seconds: rain"]))
         self.assertIn("speaks of 9 seconds and the video has 0.7", processed.comments)

@@ -182,6 +182,17 @@ def ram_cache_gb(reserved: float = 0.0) -> float:
     return max(0.0, free - max(20.0, 0.22 * free) - reserved)
 
 
+def video_gb(request: Request) -> float:
+    """RAM for the finished frames, before they are uint8: with the experts kept in RAM, nothing else makes room for them."""
+    from .engine import refiner
+
+    width, height, frames = request.width, request.height, request.frames
+    if request.refine:
+        (width, height), frames = refiner.trained_size(width, height), 2 * frames
+    # twice: the engine makes them once more when it moves them from the card
+    return 2 * width * height * frames * 3 * 4 / 2**30
+
+
 def sample(p, *args, **kwargs):
     """The whole generation. Returns the first frame as Forge's decoded image; the video waits in p.magi2_result."""
     from modules import processing, shared
@@ -244,7 +255,7 @@ def generate(p, request: Request) -> torch.Tensor:
             state.assign_current_image(pipeline._latent_preview_rgb(clean[:, clean.shape[1] // 2]))
 
     keep = bool(getattr(shared.opts, "magi2_keep_in_ram", False))
-    swap = pipeline.SwapConfig(ram_cache_gb=ram_cache_gb(REFINER_GB if keep and request.refine else 0), keep_in_ram=keep)
+    swap = pipeline.SwapConfig(ram_cache_gb=ram_cache_gb((REFINER_GB if request.refine else 0) + video_gb(request) if keep else 0), keep_in_ram=keep)
     bundle = {"model_path": engine.path, "code_dir": code, "swap": swap, "loras": adapters or None}
     samples = pipeline.sample_latents(bundle, engine.prompt[1], request.width, request.height, request.seconds, request.fps, request.steps, 8,
                                       int(p.seeds[0]), first_frame=first_frame, ref_latents=seen, sampler_name=SAMPLERS[request.sampler],
@@ -257,7 +268,8 @@ def generate(p, request: Request) -> torch.Tensor:
     frames, audio, _ = pipeline.decode_samples(samples, components.video_decoder, components.sound_decoder, tile_size=-1)
     frames = frames[:2 * request.frames - 1 if request.refine else request.frames]  # at 25 FPS the engine repeats the last one
     first = frames[0].permute(2, 0, 1).float().cpu()
-    pixels = frames.clamp(0, 1).mul(255).round().to(torch.uint8).cpu().numpy()
+    pixels = to_pixels(frames)
+    del frames
     if request.refine:  # it doubles the frames across the cuts too
         from . import rife
 
@@ -306,6 +318,14 @@ def refined(p, request: Request, samples: dict, texts: list) -> dict:
     finally:
         del weights
         pipeline.free_memory(device, unload_models=False)
+
+
+def to_pixels(frames: torch.Tensor) -> np.ndarray:
+    """uint8, one frame at a time: 15 seconds in 1920x1088 are 9 GB as they are, and every copy would be another 9."""
+    pixels = np.empty(tuple(frames.shape), np.uint8)
+    for i, frame in enumerate(frames):
+        pixels[i] = frame.clamp(0, 1).mul(255).round().to(torch.uint8).cpu().numpy()
+    return pixels
 
 
 def smoother_file() -> Path:
