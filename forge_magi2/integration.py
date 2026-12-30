@@ -54,7 +54,7 @@ def validate(p) -> None:
             raise Magi2Error("MAGI-2 does not have the latent upscale resize mode. Choose another one.")
 
 
-def before_process(p, fps=None, sound=True, smooth=False, refine=False, reference_files=None) -> None:
+def before_process(p, fps=None, sound=True, smooth=False, refine=False, reference_files=None, video_sound=False) -> None:
     """Before Forge loads the model. Forge logs and swallows what a script raises, so an error waits for init, which
     Forge calls itself."""
     for name in REPLACED:
@@ -66,7 +66,7 @@ def before_process(p, fps=None, sound=True, smooth=False, refine=False, referenc
         release()
         return
     try:
-        prepare(p, info, fps, sound, smooth, refine, reference_files)
+        prepare(p, info, fps, sound, smooth, refine, reference_files, video_sound)
     except Magi2Error as error:
         print(f"[MAGI-2] {error}")
 
@@ -88,7 +88,7 @@ def written_prompt(p) -> str:
     return prompt if isinstance(prompt, str) else str(next(iter(prompt or []), ""))
 
 
-def prepare(p, info, fps, sound, smooth, refine, reference_files) -> None:
+def prepare(p, info, fps, sound, smooth, refine, reference_files, video_sound) -> None:
     from modules import shared
 
     from .contracts import DEFAULT_FPS
@@ -106,7 +106,7 @@ def prepare(p, info, fps, sound, smooth, refine, reference_files) -> None:
 
         reader.FFMPEG = text_encoder.FFMPEG = ffmpeg
     p.magi2_written = written_prompt(p)
-    p.magi2_references = references.groups(reference_files, p.magi2_written)
+    p.magi2_references = references.groups(reference_files, p.magi2_written, bool(video_sound))
     components = files.find_components(info.filename, selected).require(first_frame or references.needs_images(p.magi2_references))
     if request.smooth:
         smoother_file()  # downloaded now, and not after minutes of work
@@ -374,7 +374,8 @@ def write_settings(p, video, request: Request, infotext) -> None:
     settings = dict(prompt=p.magi2_written, negative_prompt=getattr(p, "negative_prompt", ""), seed=int(p.all_seeds[0]), width=request.width,
                     height=request.height, frames=request.frames, fps=request.fps, video_fps=request.video_fps, steps=request.steps,
                     sampler=request.sampler, scheduler=p.scheduler, cfg=p.cfg_scale, sound=request.sound, smooth=request.smooth, refine=request.refine,
-                    references=[Path(next(iter(g.values()))).name for g in p.magi2_references], infotext=infotext)
+                    references=[Path(next(iter(g.values()))).name for g in p.magi2_references],
+                    reference_video_sound=references.has_video_sound(p.magi2_references), infotext=infotext)
     try:
         Path(video).with_suffix(".json").write_text(json.dumps(settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     except OSError as error:

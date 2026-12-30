@@ -1,6 +1,7 @@
 """The files of the References field: what each one is, its @name in the prompt, and what the engine is given.
 
-MAGI-2 numbers them by kind, in their order: @Image1, @Image2, @Video1, @Audio1. A video brings its own sound along.
+MAGI-2 numbers them by kind, in their order: @Image1, @Image2, @Video1, @Audio1. A video can bring its own sound along,
+but then the sound of the result takes after it, and it often came out metallic: it is left out unless asked for.
 """
 
 import os
@@ -40,7 +41,7 @@ def names(files) -> list[tuple[str, str]]:
     return out
 
 
-def groups(files, prompt: str) -> list[dict]:
+def groups(files, prompt: str, video_sound: bool = False) -> list[dict]:
     """What the engine is given, checked before any work: the files, their number and length, and the names in the prompt."""
     paths = paths_of(files)
     for path in paths:
@@ -58,7 +59,7 @@ def groups(files, prompt: str) -> list[dict]:
 
     from .engine.native.references import parse_groups
 
-    keys = {"image": ("image_path",), "video": ("video_path", "audio_path"), "audio": ("audio_path",)}
+    keys = {"image": ("image_path",), "video": ("video_path", "audio_path") if video_sound else ("video_path",), "audio": ("audio_path",)}
     try:
         return parse_groups([dict.fromkeys(keys[kind_of(p)], p) for p in paths])  # a silent video loses its audio_path here
     except (ValueError, OSError) as error:
@@ -77,4 +78,9 @@ def key(found: list[dict]) -> tuple:
 
 def describe(found: list[dict]) -> str:
     counts = {kind: sum(next(iter(g)) == f"{kind}_path" for g in found) for kind in KINDS}
-    return ", ".join(f"{n} {kind}{'s' if n > 1 else ''}" for kind, n in counts.items() if n)
+    text = ", ".join(f"{n} {kind}{'s' if n > 1 else ''}" for kind, n in counts.items() if n)
+    return text + (", sound of the videos" if has_video_sound(found) else "")
+
+
+def has_video_sound(found: list[dict]) -> bool:
+    return any("video_path" in g and "audio_path" in g for g in found)

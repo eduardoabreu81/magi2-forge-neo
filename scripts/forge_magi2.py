@@ -44,8 +44,8 @@ class Script(scripts.Script):
                                 (panel.refine, lambda d: "MAGI-2 Refine" in d if "MAGI-2 Frames" in d else None)]
         return panel.inputs
 
-    def before_process(self, p, fps=None, sound=True, smooth=False, refine=False, references=None, *args):
-        integration.before_process(p, fps, sound, smooth, refine, references)
+    def before_process(self, p, fps=None, sound=True, smooth=False, refine=False, references=None, video_sound=False, *args):
+        integration.before_process(p, fps, sound, smooth, refine, references, video_sound)
 
     def process(self, p, *args):
         integration.process(p)

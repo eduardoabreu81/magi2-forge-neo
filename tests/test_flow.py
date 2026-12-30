@@ -268,8 +268,8 @@ class FlowTest(unittest.TestCase):
                       cfg_scale=7.0, scheduler="Simple", script_args=())
         return types.SimpleNamespace(**values | extra)
 
-    def generate(self, p, fps=12.5, sound=True, smooth=False, refine=False, references=None):
-        self.integration.before_process(p, fps, sound, smooth, refine, references)
+    def generate(self, p, fps=12.5, sound=True, smooth=False, refine=False, references=None, video_sound=False):
+        self.integration.before_process(p, fps, sound, smooth, refine, references, video_sound)
         self.integration.process(p)
         with torch.inference_mode():  # as Forge calls them
             p.init([], [], [])
@@ -304,7 +304,7 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(json.loads(text), {
             "prompt": "um balão à noite <lora:x:1>", "negative_prompt": "", "seed": 7, "width": 64, "height": 64, "frames": 9, "fps": 12.5,
             "video_fps": 12.5, "steps": 2, "sampler": "Euler", "scheduler": "MAGI-2", "cfg": 1.0, "sound": False, "smooth": False, "refine": False,
-            "references": [], "infotext": "a red kite\nSteps: 2"})
+            "references": [], "reference_video_sound": False, "infotext": "a red kite\nSteps: 2"})
 
         self.shared.opts.magi2_save_json = False
         _, processed = self.generate(self.processing())
@@ -412,16 +412,22 @@ class FlowTest(unittest.TestCase):
         with mock.patch.object(reader, "IMAGE_BUCKETS", ((64, 64), (96, 64))), \
                 mock.patch.object(self.pipeline, "encode_references", wraps=self.pipeline.encode_references) as read, \
                 mock.patch.object(self.pipeline, "sample_latents", wraps=self.pipeline.sample_latents) as spy:
-            _, processed = self.generate(p, references=paths)
+            _, processed = self.generate(p, references=paths, video_sound=True)
+            groups = self.seen_groups
             again = self.processing(prompt="@Image1 waves", prompts=["@Image1 waves"])
-            self.generate(again, references=paths)
+            self.generate(again, references=paths, video_sound=True)
+            quiet = self.processing(prompt="@Video1", prompts=["@Video1"])
+            self.generate(quiet, references=paths)
         self.assertTrue(Path(processed.video_path).is_file(), processed.comments)
-        self.assertEqual(self.seen_groups, [{"image_path": paths[0]}, {"video_path": paths[1], "audio_path": paths[1]}])
-        self.assertEqual(p.extra_generation_params["MAGI-2 References"], "1 image, 1 video")
+        self.assertEqual(groups, [{"image_path": paths[0]}, {"video_path": paths[1], "audio_path": paths[1]}])
+        self.assertEqual(p.extra_generation_params["MAGI-2 References"], "1 image, 1 video, sound of the videos")
+        self.assertEqual(self.seen_groups, [{"image_path": paths[0]}, {"video_path": paths[1]}])  # the picture alone, unless asked
+        self.assertEqual(quiet.extra_generation_params["MAGI-2 References"], "1 image, 1 video")
+        self.assertEqual(spy.call_args_list[2].kwargs["ref_latents"]["ref_audios"], [])
         given = spy.call_args_list[0].kwargs
         self.assertEqual([len(given["ref_latents"][k]) for k in ("ref_images", "ref_videos", "ref_audios", "audio_parents")], [1, 1, 1, 1])
         self.assertIsNotNone(given["first_frame"])
-        self.assertEqual(read.call_count, 1)  # the same files are read once
+        self.assertEqual(read.call_count, 2)  # the same files are read once
 
     def test_wrong_references(self):
         picture = next(iter(self.tiny.REFERENCES[0].values()))

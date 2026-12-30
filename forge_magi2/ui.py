@@ -121,6 +121,7 @@ class Panel:
             with gr.Accordion("References", open=False, elem_id=f"{self.tab}_magi2_references_panel"):
                 self.references = gr.File(label="Images, videos and sounds", file_count="multiple", type="filepath",
                                           file_types=["image", "video", "audio"], elem_id=f"{self.tab}_magi2_references")
+                self.video_sound = gr.Checkbox(value=False, label="Use the sound of the videos too", elem_id=f"{self.tab}_magi2_reference_sound")
                 self.names = gr.Markdown(NO_REFERENCES, elem_id=f"{self.tab}_magi2_reference_names")
                 self.references.change(reference_names, inputs=[self.references], outputs=[self.names], queue=False, show_progress=False)
             self.status = gr.Markdown("", elem_id=f"{self.tab}_magi2_status")
@@ -130,7 +131,7 @@ class Panel:
 
     @property
     def inputs(self):
-        return [self.fps, self.sound, self.smooth, self.refine, self.references]  # the order of integration.before_process
+        return [self.fps, self.sound, self.smooth, self.refine, self.references, self.video_sound]  # the order of integration.before_process
 
     @property
     def needed(self):
