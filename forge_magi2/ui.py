@@ -5,7 +5,7 @@ import html
 
 import gradio as gr
 
-from . import files
+from . import files, references
 from .contracts import (
     DEFAULT_FPS,
     DEFAULT_FRAMES,
@@ -96,6 +96,16 @@ def describe(checkpoint, modules) -> tuple[str, str]:
     return "Video and sound are made together. In img2img, the input image is the first frame.", "  \n".join(lines)
 
 
+NO_REFERENCES = ("People, things, a motion or a voice for the video to use. Each file gets a name to write in the prompt: "
+                 "*@Image1 walks into the kitchen of @Image2 and speaks with the voice of @Audio1.*")
+
+
+def reference_names(paths) -> str:
+    lines = [f"**{name}** {html.escape(file)}" if name else f"{html.escape(file)}: not an image, a video or a sound"
+             for name, file in references.names(paths)]
+    return "Names for the prompt: " + "  \n".join(["", *lines]) if lines else NO_REFERENCES
+
+
 class Panel:
     def __init__(self, img2img: bool):
         self.tab = "img2img" if img2img else "txt2img"
@@ -108,6 +118,11 @@ class Panel:
                 self.smooth = gr.Checkbox(value=False, label="Smooth to 25 FPS", elem_id=f"{self.tab}_magi2_smooth")
                 self.refine = gr.Checkbox(value=False, label="Refine to 2x size and 25 FPS", elem_id=f"{self.tab}_magi2_refine")
                 self.sound = gr.Checkbox(value=True, label="Include sound", elem_id=f"{self.tab}_magi2_sound")
+            with gr.Accordion("References", open=False, elem_id=f"{self.tab}_magi2_references_panel"):
+                self.references = gr.File(label="Images, videos and sounds", file_count="multiple", type="filepath",
+                                          file_types=["image", "video", "audio"], elem_id=f"{self.tab}_magi2_references")
+                self.names = gr.Markdown(NO_REFERENCES, elem_id=f"{self.tab}_magi2_reference_names")
+                self.references.change(reference_names, inputs=[self.references], outputs=[self.names], queue=False, show_progress=False)
             self.status = gr.Markdown("", elem_id=f"{self.tab}_magi2_status")
             with gr.Accordion("Files", open=False):
                 self.files = gr.Markdown("", elem_id=f"{self.tab}_magi2_files")
@@ -115,7 +130,7 @@ class Panel:
 
     @property
     def inputs(self):
-        return [self.fps, self.sound, self.smooth, self.refine]  # the order of integration.before_process
+        return [self.fps, self.sound, self.smooth, self.refine, self.references]  # the order of integration.before_process
 
     @property
     def needed(self):

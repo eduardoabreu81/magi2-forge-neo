@@ -64,6 +64,15 @@ class MediaTest(unittest.TestCase):
             media.export_video(np.zeros((2, 47, 63, 3), np.uint8), None, Path(folder) / "odd.mp4", fps=12.5)
 
 
+class ReferencesTest(unittest.TestCase):
+    def test_names(self):
+        from forge_magi2 import references
+
+        self.assertEqual(references.names(["C:/a/x.PNG", "b.mp4", "c.jpg", "d.wav", "e.txt"]),
+                         [("@Image1", "x.PNG"), ("@Video1", "b.mp4"), ("@Image2", "c.jpg"), ("@Audio1", "d.wav"), ("", "e.txt")])
+        self.assertEqual(references.names(None), [])
+
+
 class SmoothTest(unittest.TestCase):
     @staticmethod
     def scene(seed: int, count: int) -> np.ndarray:
@@ -232,14 +241,15 @@ class FlowTest(unittest.TestCase):
         opts = types.SimpleNamespace(live_previews_enable=True, img2img_background_color="#ffffff", outdir_samples="", outdir_videos=str(self.folder / "out"), sd_model_checkpoint="tiny",
                                      magi2_keep_in_ram=False,
                                      forge_additional_modules=[], magi2_ffmpeg_path="")
-        self.encoded, self.plain, self.engine.prompt = [], [], None
+        self.encoded, self.plain, self.engine.prompt, self.engine.references = [], [], None, None
 
         def encode_plain(path, prompts, code):
             self.plain += prompts
             return [torch.zeros(5, self.tiny.TEXT_DIM)]
 
-        def encode_text(path, prompt, code):
+        def encode_text(path, prompt, code, reference_groups=None):
             self.encoded.append(prompt)
+            self.seen_groups = reference_groups
             generator = torch.Generator().manual_seed(len(prompt))
             return {"text": torch.randn(11, self.tiny.TEXT_DIM, generator=generator).bfloat16(), "prompt": prompt}
 
@@ -258,8 +268,8 @@ class FlowTest(unittest.TestCase):
                       cfg_scale=7.0, scheduler="Simple", script_args=())
         return types.SimpleNamespace(**values | extra)
 
-    def generate(self, p, fps=12.5, sound=True, smooth=False, refine=False):
-        self.integration.before_process(p, fps, sound, smooth, refine)
+    def generate(self, p, fps=12.5, sound=True, smooth=False, refine=False, references=None):
+        self.integration.before_process(p, fps, sound, smooth, refine, references)
         self.integration.process(p)
         with torch.inference_mode():  # as Forge calls them
             p.init([], [], [])
@@ -361,6 +371,52 @@ class FlowTest(unittest.TestCase):
             self.integration.before_process(p, 12.5, True, False, True)
         with self.assertRaisesRegex(Magi2Error, "The refiner needs"):
             p.init([], [], [])
+
+    def test_references(self):
+        """An image, a video with its sound and a sound, from the panel to the engine, together with a first frame."""
+        from forge_magi2.engine.native import references as reader
+
+        paths = [next(iter(g.values())) for g in self.tiny.REFERENCES[:2]]
+        p = self.processing(prompt="@Image1 dances as in @Video1 <lora:x:1>", prompts=["@Image1 dances as in @Video1 "],
+                            init_images=[Image.new("RGB", (64, 64), "red")], resize_mode=1)
+        with mock.patch.object(reader, "IMAGE_BUCKETS", ((64, 64), (96, 64))), \
+                mock.patch.object(self.pipeline, "encode_references", wraps=self.pipeline.encode_references) as read, \
+                mock.patch.object(self.pipeline, "sample_latents", wraps=self.pipeline.sample_latents) as spy:
+            _, processed = self.generate(p, references=paths)
+            again = self.processing(prompt="@Image1 waves", prompts=["@Image1 waves"])
+            self.generate(again, references=paths)
+        self.assertTrue(Path(processed.video_path).is_file(), processed.comments)
+        self.assertEqual(self.seen_groups, [{"image_path": paths[0]}, {"video_path": paths[1], "audio_path": paths[1]}])
+        self.assertEqual(p.extra_generation_params["MAGI-2 References"], "1 image, 1 video")
+        given = spy.call_args_list[0].kwargs
+        self.assertEqual([len(given["ref_latents"][k]) for k in ("ref_images", "ref_videos", "ref_audios", "audio_parents")], [1, 1, 1, 1])
+        self.assertIsNotNone(given["first_frame"])
+        self.assertEqual(read.call_count, 1)  # the same files are read once
+
+    def test_wrong_references(self):
+        picture = next(iter(self.tiny.REFERENCES[0].values()))
+        for files, prompt, words in (([], "@Image1 sings", "names @Image1, and References does not have it"), ([picture], "@Image2 sings", "names @Image2"),
+                                     ([str(self.folder / "notes.txt")], "", "notes.txt is not an image"), ([str(self.folder / "gone.png")], "", "gone.png was not found")):
+            with self.subTest(words):
+                p = self.processing(prompt=prompt)
+                self.integration.before_process(p, 12.5, True, False, False, files)
+                with self.assertRaisesRegex(Magi2Error, words):
+                    p.init([], [], [])
+
+    def test_caption_as_json(self):
+        """Regional Boxes' caption reaches the model as the text it was trained with, also when its braces were taken away."""
+        caption = {"global_layer": {"context": "Night market"}, "dynamic_layer": {"timeline_segments": [
+            {"segment_basic_info": {"timestamp_range": "00:00.0-00:09.0", "segment_description": "Rain."}}]}}
+        written = json.dumps(caption) + " <lora:dmd2:1>, film grain"
+        texts = []
+        for made in (json.dumps(caption) + " , film grain", json.dumps(caption).replace("{", "").replace("}", "") + " , film grain"):
+            _, processed = self.generate(self.processing(prompt=written, prompts=[made]))
+            texts.append(self.encoded[-1])
+            self.assertIn("speaks of 9 seconds and the video has 0.7", processed.comments)
+        self.assertEqual(texts[0], texts[1])
+        self.assertTrue(texts[0].startswith("# global_layer\n\ncontext:Night market"), texts[0])
+        self.assertIn("timestamp_range:00:00.0-00:09.0", texts[0])
+        self.assertTrue(texts[0].endswith("film grain\n") and "lora" not in texts[0], texts[0])
 
     def test_model_stays_in_ram_until_another_one_works(self):
         from forge_magi2.engine import kept_ram

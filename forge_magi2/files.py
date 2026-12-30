@@ -82,7 +82,7 @@ class Components:
         "video_decoder": ("Video decoder", f"{VIDEO_DECODER}/ (config.json and model.safetensors)"),
         "sound_decoder": ("Sound decoder", f"{SOUND_DECODER}/pretrained_weight/ear_vae_44k.pyt"),
         "sound_stats": ("Sound statistics", SOUND_STATS),
-        "image_encoder": ("Image encoder, for img2img", IMAGE_ENCODER),
+        "image_encoder": ("Image encoder, for img2img and references", IMAGE_ENCODER),
     }
 
     def missing(self, first_frame: bool) -> list[str]:

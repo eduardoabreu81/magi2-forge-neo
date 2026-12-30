@@ -50,6 +50,7 @@ class Magi2Engine(ForgeDiffusionEngine):
         # the last prompt and its features: a new seed does not read the text encoder again
         self.prompt: tuple | None = None
         self.plain_prompt: list | None = None  # the same prompt as the refiner reads it
+        self.references: tuple | None = None  # the last references, as the model sees them
         self._tokenizer = None
 
     def get_learned_conditioning(self, prompt):

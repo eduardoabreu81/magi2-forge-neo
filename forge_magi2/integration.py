@@ -13,7 +13,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from . import files, host, media
+from . import files, host, media, references
+from . import prompt as prompts
 from .contracts import SAMPLERS, SCHEDULE, Magi2Error, Request, prompt_seconds
 
 REPLACED = ("init", "setup_conds", "sample")
@@ -51,7 +52,7 @@ def validate(p) -> None:
             raise Magi2Error("MAGI-2 does not have the latent upscale resize mode. Choose another one.")
 
 
-def before_process(p, fps=None, sound=True, smooth=False, refine=False) -> None:
+def before_process(p, fps=None, sound=True, smooth=False, refine=False, reference_files=None) -> None:
     """Before Forge loads the model. Forge logs and swallows what a script raises, so an error waits for init, which
     Forge calls itself."""
     for name in REPLACED:
@@ -63,7 +64,7 @@ def before_process(p, fps=None, sound=True, smooth=False, refine=False) -> None:
         release()
         return
     try:
-        prepare(p, info, fps, sound, smooth, refine)
+        prepare(p, info, fps, sound, smooth, refine, reference_files)
     except Magi2Error as error:
         print(f"[MAGI-2] {error}")
 
@@ -80,7 +81,12 @@ def release() -> None:
         kept.drop()
 
 
-def prepare(p, info, fps, sound, smooth, refine) -> None:
+def written_prompt(p) -> str:
+    prompt = getattr(p, "prompt", "")
+    return prompt if isinstance(prompt, str) else str(next(iter(prompt or []), ""))
+
+
+def prepare(p, info, fps, sound, smooth, refine, reference_files) -> None:
     from modules import shared
 
     from .contracts import DEFAULT_FPS
@@ -91,8 +97,15 @@ def prepare(p, info, fps, sound, smooth, refine) -> None:
     request = Request(width=p.width, height=p.height, frames=p.batch_size, fps=fps or DEFAULT_FPS, sound=bool(sound),
                       sampler=p.sampler_name or "Euler", steps=p.steps, smooth=smooth, refine=refine)
     selected = getattr(p, "override_settings", {}).get("forge_additional_modules", shared.opts.forge_additional_modules) or []
-    components = files.find_components(info.filename, selected).require(first_frame)
-    media.find_ffmpeg(getattr(shared.opts, "magi2_ffmpeg_path", ""))
+    ffmpeg = media.find_ffmpeg(getattr(shared.opts, "magi2_ffmpeg_path", ""))
+    if reference_files:
+        from .engine.native import references as reader
+        from .engine.native import text_encoder
+
+        reader.FFMPEG = text_encoder.FFMPEG = ffmpeg
+    p.magi2_written = written_prompt(p)
+    p.magi2_references = references.groups(reference_files, p.magi2_written)
+    components = files.find_components(info.filename, selected).require(first_frame or references.needs_images(p.magi2_references))
     if request.smooth:
         smoother_file()  # downloaded now, and not after minutes of work
     if request.refine:
@@ -120,6 +133,8 @@ def process(p) -> None:
         p.extra_generation_params["MAGI-2 Smooth"] = True
     if request.refine:
         p.extra_generation_params["MAGI-2 Refine"] = True
+    if p.magi2_references:
+        p.extra_generation_params["MAGI-2 References"] = references.describe(p.magi2_references)
 
 
 def init(p, *args) -> None:
@@ -191,13 +206,22 @@ def generate(p, request: Request) -> torch.Tensor:
     adapters = loras(p)
 
     state.textinfo = "MAGI-2: reading the prompt"
-    prompt = p.prompts[0].strip()  # Forge leaves the space before a <lora:...>, and it would be one more token
-    key = prompt, str(components.text_encoder)
+    prompt = prompts.text_for_model(p.prompts[0], p.magi2_written)
+    groups = p.magi2_references
+    key = prompt, str(components.text_encoder), references.key(groups)
     if engine.prompt is None or engine.prompt[0] != key:
-        engine.prompt, engine.plain_prompt = (key, pipeline.encode_text(components.text_encoder, prompt, code)), None
+        engine.prompt, engine.plain_prompt = (key, pipeline.encode_text(components.text_encoder, prompt, code, reference_groups=groups or None)), None
     if request.refine and engine.plain_prompt is None:
         engine.plain_prompt = pipeline.encode_plain(components.text_encoder, [engine.prompt[1]["prompt"]], code)
     pipeline.check_interrupted()
+
+    seen = None
+    if groups:
+        if engine.references is None or engine.references[0] != key[2]:
+            state.textinfo = "MAGI-2: reading the references"
+            engine.references = key[2], pipeline.encode_references({"groups": groups}, components.image_encoder, components.sound_decoder, code)
+        seen = engine.references[1]
+        pipeline.check_interrupted()
 
     first_frame = None
     if p.magi2_image is not None:
@@ -220,7 +244,7 @@ def generate(p, request: Request) -> torch.Tensor:
     swap = pipeline.SwapConfig(ram_cache_gb=ram_cache_gb(REFINER_GB if keep and request.refine else 0), keep_in_ram=keep)
     bundle = {"model_path": engine.path, "code_dir": code, "swap": swap, "loras": adapters or None}
     samples = pipeline.sample_latents(bundle, engine.prompt[1], request.width, request.height, request.seconds, request.fps, request.steps, 8,
-                                      int(p.seeds[0]), first_frame=first_frame, sampler_name=SAMPLERS[request.sampler],
+                                      int(p.seeds[0]), first_frame=first_frame, ref_latents=seen, sampler_name=SAMPLERS[request.sampler],
                                       progress_cb=progress, film_cb=preview)
 
     if request.refine:
@@ -323,7 +347,7 @@ def postprocess(p, processed) -> None:
     except Exception as error:
         print(f"[MAGI-2] {error}")
         processed.comments += f"MAGI-2: {error}\n"
-    end = prompt_seconds(p.prompts[0])
+    end = prompts.caption_seconds(p.magi2_written) or prompt_seconds(p.prompts[0])
     if end > request.seconds + 0.5:
         processed.comments += (f"The prompt speaks of {end:g} seconds and the video has {request.seconds:.1f}. "
                                "Raise Frames or shorten the timeline.\n")
