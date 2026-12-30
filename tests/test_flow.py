@@ -239,7 +239,7 @@ class FlowTest(unittest.TestCase):
                                            sampling_step=0, sampling_steps=0, seen=[])
         self.state.assign_current_image = lambda image: (self.state.seen.append(image), setattr(self.state, "current_image", image))
         opts = types.SimpleNamespace(live_previews_enable=True, img2img_background_color="#ffffff", outdir_samples="", outdir_videos=str(self.folder / "out"), sd_model_checkpoint="tiny",
-                                     magi2_keep_in_ram=False,
+                                     magi2_keep_in_ram=False, magi2_save_json=False,
                                      forge_additional_modules=[], magi2_ffmpeg_path="")
         self.encoded, self.plain, self.engine.prompt, self.engine.references = [], [], None, None
 
@@ -293,6 +293,36 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(self.encoded.count("a red kite"), 1)  # the same prompt is read once
         self.assertEqual(self.state.sampling_steps, 2 * 4)
         self.assertEqual(len(self.state.seen), 4)
+
+    def test_settings_next_to_the_video(self):
+        self.shared.opts.magi2_save_json = True
+        p = self.processing(prompt="um balão à noite <lora:x:1>", prompts=["um balão à noite "])
+        _, processed = self.generate(p, sound=False)
+        file = Path(processed.video_path).with_suffix(".json")
+        text = file.read_text(encoding="utf-8")
+        self.assertIn("um balão à noite <lora:x:1>", text)
+        self.assertEqual(json.loads(text), {
+            "prompt": "um balão à noite <lora:x:1>", "negative_prompt": "", "seed": 7, "width": 64, "height": 64, "frames": 9, "fps": 12.5,
+            "video_fps": 12.5, "steps": 2, "sampler": "Euler", "scheduler": "MAGI-2", "cfg": 1.0, "sound": False, "smooth": False, "refine": False,
+            "references": [], "infotext": "a red kite\nSteps: 2"})
+
+        self.shared.opts.magi2_save_json = False
+        _, processed = self.generate(self.processing())
+        self.assertTrue(Path(processed.video_path).is_file())
+        self.assertFalse(Path(processed.video_path).with_suffix(".json").exists())
+
+        self.shared.opts.magi2_save_json = True
+        write_text = Path.write_text
+
+        def full(path, *args, **kwargs):  # FFmpeg is given a text file too: only this one fails
+            if path.suffix == ".json":
+                raise OSError("disk full")
+            return write_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "write_text", full), mock.patch("builtins.print") as said:
+            _, processed = self.generate(self.processing())
+        self.assertTrue(Path(processed.video_path).is_file(), processed.comments)
+        self.assertTrue(any("disk full" in str(c.args[0]) for c in said.call_args_list if c.args))
 
     def test_every_sampler(self):
         clips = {}

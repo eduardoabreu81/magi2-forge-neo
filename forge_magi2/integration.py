@@ -6,6 +6,7 @@ first frame as its image, and the MP4 goes to its folder for videos.
 """
 
 import functools
+import json
 import sys
 import uuid
 from pathlib import Path
@@ -18,6 +19,7 @@ from . import prompt as prompts
 from .contracts import SAMPLERS, SCHEDULE, Magi2Error, Request, prompt_seconds
 
 REPLACED = ("init", "setup_conds", "sample")
+JSON_SETTING = "magi2_save_json"
 LATENT_UPSCALE = 3  # img2img's resize mode that works on Forge's own latents
 
 
@@ -358,9 +360,25 @@ def write(p, processed, request: Request, pixels, sound, rate) -> str:
 
     infotext = processed.infotexts[0] if processed.infotexts else processed.info
     folder = Path(shared.opts.outdir_samples or shared.opts.outdir_videos)  # where Forge puts its own videos
-    return media.export_video(pixels, sound, folder / f"magi2-{int(p.all_seeds[0])}-{uuid.uuid4().hex[:8]}.mp4", fps=request.video_fps, rate=rate,
-                              ffmpeg=getattr(shared.opts, "magi2_ffmpeg_path", ""), infotext=infotext,
-                              cancelled=lambda: shared.state.interrupted)
+    video = media.export_video(pixels, sound, folder / f"magi2-{int(p.all_seeds[0])}-{uuid.uuid4().hex[:8]}.mp4", fps=request.video_fps, rate=rate,
+                               ffmpeg=getattr(shared.opts, "magi2_ffmpeg_path", ""), infotext=infotext,
+                               cancelled=lambda: shared.state.interrupted)
+    if getattr(shared.opts, JSON_SETTING, True):
+        write_settings(p, video, request, infotext)
+    return video
+
+
+def write_settings(p, video, request: Request, infotext) -> None:
+    """What the video was made with, in a .json file next to it. The video is saved at this point: a problem here is only
+    told. fps is the one asked for, and video_fps the one of the file, which Smooth and Refine double."""
+    settings = dict(prompt=p.magi2_written, negative_prompt=getattr(p, "negative_prompt", ""), seed=int(p.all_seeds[0]), width=request.width,
+                    height=request.height, frames=request.frames, fps=request.fps, video_fps=request.video_fps, steps=request.steps,
+                    sampler=request.sampler, scheduler=p.scheduler, cfg=p.cfg_scale, sound=request.sound, smooth=request.smooth, refine=request.refine,
+                    references=[Path(next(iter(g.values()))).name for g in p.magi2_references], infotext=infotext)
+    try:
+        Path(video).with_suffix(".json").write_text(json.dumps(settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    except OSError as error:
+        print(f"[MAGI-2] the settings could not be written next to the video: {error}")
 
 
 def paste(infotext, params) -> None:

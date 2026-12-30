@@ -57,6 +57,8 @@ class Script(scripts.Script):
 def settings():
     shared.opts.add_option("magi2_keep_in_ram", shared.OptionInfo(False, "Keep the model in RAM between videos", section=("magi2", "MAGI-2")).info(
         "the next video starts sooner; the RAM stays in use until you generate with another model"))
+    shared.opts.add_option(integration.JSON_SETTING, shared.OptionInfo(
+        True, "Save the settings in a .json file next to each video", section=("magi2", "MAGI-2")).info("they are always inside the video too"))
     shared.opts.add_option("magi2_ffmpeg_path", shared.OptionInfo("", "FFmpeg executable (empty = automatic)", section=("magi2", "MAGI-2")))
 
 
