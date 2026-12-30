@@ -7,6 +7,7 @@
 [![Version](https://img.shields.io/badge/Version-0.1.0-brightgreen)](https://github.com/eduardoabreu81/magi2-forge-neo/releases)
 ![Status](https://img.shields.io/badge/Status-Work_in_progress-orange)
 [![License](https://img.shields.io/badge/License-MAGI_(non--commercial)-red)](LICENSE)
+[![Wiki](https://img.shields.io/badge/📖-Wiki-blueviolet)](https://github.com/eduardoabreu81/magi2-forge-neo/wiki)
 
 > **Extension for [Stable Diffusion WebUI Forge - Neo](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo)**
 
@@ -15,7 +16,7 @@
 Generate **videos with stereo sound, up to 30 seconds long**, with Sand AI's **[MAGI-2](https://huggingface.co/sand-ai/MAGI-2)** inside Forge Neo - describe the scene, what everyone does and says, or start from a picture, and get an MP4 made with the checkpoint, preset and Generate button you already know.
 
 <p align="center"><img src=".github/images/arm-wrestling.jpg" alt="Three frames of a video: a huge bald sailor arm wrestles a tiny granny in a pirate ship; he turns red while she calmly fixes her glasses; his arm is down on the barrel, she smiles and the pirates cheer" width="900"></p>
-<p align="center"><sub>One 5-second video made with this extension: 896x512, refined to 1920x1088. The prompt is <a href="#-tips">below</a></sub></p>
+<p align="center"><sub>One 5-second video made with this extension: 896x512, refined to 1920x1088. The prompt is <a href="#-tips">below</a>, and the video with sound is in the <a href="https://github.com/eduardoabreu81/magi2-forge-neo/wiki/Examples">Examples</a></sub></p>
 
 > [!Important]
 > **Work in progress.** MAGI-2 is a **482-billion-parameter** model: its smallest files take **more than 110 GB** on the disk, and they are read from it again and again, so an SSD is a must. The extension reads the model piece by piece, and with the memory limited to 12 GB of VRAM and 32 GB of RAM it still made 5-second videos.
@@ -52,6 +53,8 @@ Generate **videos with stereo sound, up to 30 seconds long**, with Sand AI's **[
 - **Timelines with Regional Boxes** - write the shots and what each character does
 
 Non-commercial use only: see the [MAGI Model Community License](https://github.com/eduardoabreu81/magi2-forge-neo/blob/main/LICENSE).
+
+Full version history: [Changelog](https://github.com/eduardoabreu81/magi2-forge-neo/wiki/Changelog) on the wiki.
 
 ---
 
@@ -152,6 +155,7 @@ At startup the extension installs what it needs and does not find: FFmpeg, and T
 - **With a reference sound, use 16 steps without the DMD2 LoRA** - with 6 steps the voice came out metallic
 - **Start the refiner from 896x512** - from 640x352, one of my videos came out with double outlines
 - Make a small version first to check the scene, then the large one with the same seed. The size changes the picture too
+- More on the wiki: [Writing Prompts](https://github.com/eduardoabreu81/magi2-forge-neo/wiki/Writing-Prompts), [References](https://github.com/eduardoabreu81/magi2-forge-neo/wiki/References), [Performance and Memory](https://github.com/eduardoabreu81/magi2-forge-neo/wiki/Performance-and-Memory) and [Troubleshooting](https://github.com/eduardoabreu81/magi2-forge-neo/wiki/Troubleshooting)
 
 <details>
 <summary><b>✍️ The prompt of the video above</b></summary>
@@ -195,7 +199,7 @@ Audio: rain, creaking wood, clapping and cheering pirates, Brutus groaning, Gran
 
 Made with ❤️ for the Stable Diffusion community
 
-**[Report Bug](https://github.com/eduardoabreu81/magi2-forge-neo/issues)** • **[Request Feature](https://github.com/eduardoabreu81/magi2-forge-neo/issues)**
+**[📖 Wiki](https://github.com/eduardoabreu81/magi2-forge-neo/wiki)** • **[Report Bug](https://github.com/eduardoabreu81/magi2-forge-neo/issues)** • **[Request Feature](https://github.com/eduardoabreu81/magi2-forge-neo/issues)**
 
 <sub>More Forge Neo extensions at <a href="https://eduardoabreu81.github.io/">eduardoabreu81.github.io</a></sub>
 
