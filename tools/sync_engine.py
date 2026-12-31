@@ -46,6 +46,25 @@ REPLACEMENTS = {
          "    )\n",
          "    encoder = Magi2TextEncoder(text_encoder_path, device=device)\n", 1),
         ("from .paths import find_audio_stats, find_tokenizer_dir\n", "from .paths import find_audio_stats\n", 1),
+        ("        model = Magi2Transformer(cfg.arch_config)\n    model.reset_buffers()\n",
+         "        model = Magi2Transformer(cfg.arch_config)\n    experts.fit(model, model_path)\n    model.reset_buffers()\n", 1),
+        ("    from .native.config import load_config\n    from .native.transformer import Magi2Transformer\n",
+         "    from .. import experts\n    from .native.config import load_config\n    from .native.transformer import Magi2Transformer\n", 1),
+    ],
+    # these two take the number of experts of one layer for all of them, and a checkpoint may have fewer in some
+    "w4a8_ops.py": [
+        ("        first = next((i for i, layer in enumerate(self.model.block.layers) if hasattr(layer.mlp, \"moe_mlp\")), None)\n"
+         "        if first is None:\n"
+         "            return 0\n"
+         "        return sum(torch.Size(shape).numel() * torch.empty(0, dtype=dtype).element_size() for _, shape, dtype in self._describe_head((first, 0)))\n",
+         "        layers = [i for i, layer in enumerate(self.model.block.layers) if hasattr(layer.mlp, \"moe_mlp\")]\n"
+         "        if not layers:\n"
+         "            return 0\n"
+         "        largest = max(layers, key=lambda i: self.model.block.layers[i].mlp.moe_mlp.num_experts)\n"
+         "        return sum(torch.Size(shape).numel() * torch.empty(0, dtype=dtype).element_size() for _, shape, dtype in self._describe_head((largest, 0)))\n", 1),
+        ("        self._next_head0_idx = next_idx\n        self._next_head0_range = (0, num_experts)\n",
+         "        num_experts = self.model.block.layers[next_idx].mlp.moe_mlp.num_experts\n"
+         "        self._next_head0_idx = next_idx\n        self._next_head0_range = (0, num_experts)\n", 1),
     ],
     "native/references.py": [
         ("import imageio_ffmpeg\nimport numpy as np\nfrom PIL import Image, ImageOps\n\n"

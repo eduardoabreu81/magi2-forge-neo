@@ -5,6 +5,7 @@ to load: Forge gets a model that only knows where its files are. integration.py 
 sampling, and the parts Forge expects of a model (UNet, text encoder, VAE) are empty stand-ins.
 """
 
+import contextlib
 import functools
 import os
 from pathlib import Path
@@ -87,8 +88,28 @@ def load(path) -> Magi2Engine:
     for flag in FLAGS:
         setattr(dynamic_args, flag, False)
     _skip_hash(path)
-    print(f"[MAGI-2] {Path(path).name}: read from the disk while a video is made")
-    return Magi2Engine(path)
+    source = files.source(path)
+    print(f"[MAGI-2] {source.name}: read from the disk while a video is made")
+    return Magi2Engine(source)
+
+
+def one_entry_per_model() -> None:
+    """Forge lists every file. Of a MAGI-2 in several parts only the first stays, under the name of its folder where Forge
+    shows a short one. The other parts can still be found by name, and mean the same model."""
+    from modules import sd_models
+
+    seen = set()
+    with getattr(sd_models, "checkpoints_lock", None) or contextlib.nullcontext():
+        for title, info in sorted(sd_models.checkpoints_list.items(), key=lambda entry: entry[1].filename):
+            if not files.weight_map(info.filename) or not files.is_magi2(info.filename):
+                continue
+            folder = files.source(info.filename)
+            if folder in seen:
+                del sd_models.checkpoints_list[title]
+                continue
+            seen.add(folder)
+            info.name_for_extra = info.short_title = folder.name
+            sd_models.checkpoint_aliases.setdefault(folder.name, info)
 
 
 _applied = False
@@ -110,5 +131,14 @@ def apply() -> None:
             return load(sd)
         return original(sd, additional_state_dicts=additional_state_dicts)
 
+    list_models = sd_models.list_models
+
+    @functools.wraps(list_models)
+    def list_checkpoints():
+        list_models()
+        one_entry_per_model()
+
     sd_models.forge_loader = loader.forge_loader = forge_loader
+    sd_models.list_models = list_checkpoints
+    one_entry_per_model()  # Forge made its first list before it loaded the extensions
     _applied = True

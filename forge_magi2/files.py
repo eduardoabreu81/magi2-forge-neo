@@ -4,6 +4,7 @@ import functools
 import importlib.util
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,6 +15,8 @@ MARKERS = ("pre_adapter.video_embedder.weight", "pre_adapter.audio_embedder.weig
 ENTROPACK = ".ep_slab_"
 ENTROPACK_PACKAGES = ("entropack", "dahuffman", "cupy")  # installed by install.py
 EXPERTS = ".mlp.moe_mlp.W_down"
+PART = re.compile(r"-\d{5}-of-\d{5}\.safetensors$", re.IGNORECASE)
+INDEX = "model.safetensors.index.json"
 
 TEXT_ENCODER = "qwen3.5_27b_w4a8_int.safetensors"
 VIDEO_DECODER = "turbo_vae"
@@ -33,23 +36,75 @@ def _names(path: str, size: int, mtime: float) -> frozenset:
         return frozenset(json.loads(file.read(length)))
 
 
+@functools.lru_cache(maxsize=32)
+def _weight_map(index: str, size: int, mtime: float) -> dict[str, str]:
+    found = json.loads(Path(index).read_text(encoding="utf-8")).get("weight_map")
+    return found if isinstance(found, dict) else {}
+
+
+def weight_map(path) -> dict[str, str]:
+    """Tensor -> file, when the path is one part of a model in several files. Else empty."""
+    path = Path(path)
+    if not PART.search(path.name):
+        return {}
+    index = path.parent / INDEX
+    try:
+        stat = os.stat(index)
+        found = _weight_map(str(index), stat.st_size, stat.st_mtime)
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return found if path.name in found.values() else {}
+
+
+def tensor_names(path) -> frozenset | dict:
+    """Of the whole model, also when the path is only one part of it. Reads only the header."""
+    found = weight_map(path)
+    if found:
+        return found
+    stat = os.stat(path)
+    return _names(str(path), stat.st_size, stat.st_mtime)
+
+
 def is_magi2(path) -> bool:
     """Reads only the header: the file has more than 100 GB."""
     path = str(path)
     if not path.lower().endswith(".safetensors"):
         return False
     try:
-        stat = os.stat(path)
-        names = _names(path, stat.st_size, stat.st_mtime)
+        names = tensor_names(path)
     except (OSError, ValueError):
         return False
-    return all(marker in names for marker in MARKERS)
+    # a part without its list is recognized too, for check_experts to say what is missing
+    enough = any if PART.search(path) and not weight_map(path) else all
+    return enough(marker in names for marker in MARKERS)
+
+
+def source(path) -> Path:
+    """What the engine opens: the folder of a model in several files, else the file."""
+    return Path(path).parent if weight_map(path) else Path(path)
+
+
+def check_parts(path) -> None:
+    path = Path(path)
+    if not PART.search(path.name):
+        return
+    found = weight_map(path)
+    if not found:
+        raise Magi2Error(f"{path.name} is one part of a model. Put {INDEX} from the same download into the folder {path.parent.name}.")
+    parts = sorted(set(found.values()))
+    missing = [name for name in parts if not (path.parent / name).is_file()]
+    if missing:
+        more = f" and {len(missing) - 3} more" if len(missing) > 3 else ""
+        raise Magi2Error(f"{len(missing)} of the {len(parts)} parts are missing in the folder {path.parent.name}: {', '.join(missing[:3])}{more}.")
 
 
 def check_experts(path) -> None:
-    stat = os.stat(path)
-    names = _names(str(path), stat.st_size, stat.st_mtime)
+    check_parts(path)
+    names = tensor_names(path)
     if any(ENTROPACK in name for name in names):
+        if weight_map(path):
+            raise Magi2Error("EntroPack checkpoints in several parts are not supported. Use a file with unified in its name, such as "
+                             "entropack_2b_unified.safetensors.")
         check_entropack(Path(path).name)
         return
     if not any(EXPERTS in name for name in names):

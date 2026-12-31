@@ -94,6 +94,7 @@ def prepare(p, info, fps, sound, smooth, refine, reference_files, video_sound) -
     from .contracts import DEFAULT_FPS
 
     validate(p)
+    files.check_parts(info.filename)
     first_frame = is_img2img(p)
     asked = p.width, p.height, p.batch_size
     request = Request(width=p.width, height=p.height, frames=p.batch_size, fps=fps or DEFAULT_FPS, sound=bool(sound),

@@ -19,7 +19,7 @@ Generate **videos with stereo sound, up to 30 seconds long**, with Sand AI's **[
 <p align="center"><sub>One 5-second video made with this extension: 896x512, refined to 1920x1088. The prompt is <a href="#-tips">below</a>, and the video with sound is in the <a href="https://github.com/eduardoabreu81/magi2-forge-neo/wiki/Examples">Examples</a></sub></p>
 
 > [!Important]
-> **Work in progress.** MAGI-2 is a **482-billion-parameter** model: its smallest files take **more than 110 GB** on the disk, and they are read from it again and again, so an SSD is a must. The extension reads the model piece by piece, and with the memory limited to 12 GB of VRAM and 32 GB of RAM it still made 5-second videos.
+> **Work in progress.** MAGI-2 is a **482-billion-parameter** model: its files take **more than 100 GB** on the disk, and they are read from it again and again, so an SSD is a must. The extension reads the model piece by piece, and with the memory limited to 12 GB of VRAM and 32 GB of RAM it still made 5-second videos.
 >
 > I tested it with the real model on Linux with an NVIDIA card. On Windows I tested the interface, but not yet the real model.
 
@@ -114,6 +114,7 @@ Full version history: [Changelog](https://github.com/eduardoabreu81/magi2-forge-
 | File | Where it goes | From |
 | --- | --- | --- |
 | `magi2_qtip_2bit.safetensors` (137 GB), `magi2_qtip_15_mix.safetensors` (113 GB) or `magi2_w4a8_int.safetensors` (275 GB), or an EntroPack one such as `entropack_2b_unified.safetensors` (131 GB) | `models/Stable-diffusion` | [Alissonerdx/MAGI-2-ComfyUI](https://huggingface.co/Alissonerdx/MAGI-2-ComfyUI) |
+| Or, to save disk space, the whole folder `magi2_lite25` (87 GB in 41 parts) | `models/Stable-diffusion/magi2_lite25` | [JonathanColetti/MAGI-2-ComfyUI-Turbo](https://huggingface.co/JonathanColetti/MAGI-2-ComfyUI-Turbo/tree/main/diffusion_models/magi2_lite25) |
 | `qwen3.5_27b_w4a8_int.safetensors` (18 GB) | `models/magi2` | the same |
 | `audio_latent_stats.safetensors` | `models/magi2` | the same |
 | `config.json` and `model.safetensors` | `models/magi2/turbo_vae` | [sand-ai/MAGI-2-TurboVAED](https://huggingface.co/sand-ai/MAGI-2-TurboVAED) |
@@ -124,6 +125,8 @@ Full version history: [Changelog](https://github.com/eduardoabreu81/magi2-forge-
 | `adapters.pt` of the folder `refiner_w1t7_1step_r128` (1.2 GB), for the refiner | `models/magi2/refiner_w1t7_1step_r128` | [gc558/MAGI-2-preview-F1-Distill-RL-LoRAs](https://huggingface.co/gc558/MAGI-2-preview-F1-Distill-RL-LoRAs) |
 
 4. Pick the **MAGI-2** UI preset and the checkpoint. The other files are found by name: nothing has to be selected in **VAE / Text Encoder**. **Files**, in the **MAGI-2 Video** panel, says what is missing
+
+A checkpoint in several parts, like `magi2_lite25`, shows up once in the list, as its first part. Keep `model.safetensors.index.json` in the same folder. `magi2_lite25` is new here: I tested how it opens, but have not made a video with it yet.
 
 At startup the extension installs what it needs and does not find: FFmpeg, and Triton on Windows with an NVIDIA card. **EntroPack** checkpoints need an NVIDIA card and a few more packages: restart Forge Neo after adding the first one.
 
@@ -183,6 +186,7 @@ Audio: rain, creaking wood, clapping and cheering pirates, Brutus groaning, Gran
 - **[Forge Neo](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo)** by Haoming02
 - **[Qwen](https://huggingface.co/Qwen/Qwen3.5-27B)** - the Qwen3.5-27B text encoder and its tokenizer (Apache 2.0)
 - **[hzwer](https://github.com/hzwer/Practical-RIFE)** - RIFE 4.25 ([MIT](forge_magi2/rife/LICENSE)), in the [safetensors file](https://huggingface.co/Comfy-Org/Frame-Interpolation) of Comfy-Org
+- **[Jonathan Coletti](https://github.com/JonathanColetti/Video-Model-Compressor)** - Video Model Compressor and the 87 GB `magi2_lite25`
 - **[gc558](https://huggingface.co/gc558/MAGI-2-preview-F1-Distill-RL-LoRAs)** - the LoRA that lets the refiner work in one step
 - **[ModelScope](https://github.com/modelscope/entropack)** - EntroPack (Apache 2.0)
 - Turbo-VAED, Wan2.2 VAE and εar-VAE: see the [third-party licenses](forge_magi2/engine/native/licenses/THIRD_PARTY_LICENSES.md)

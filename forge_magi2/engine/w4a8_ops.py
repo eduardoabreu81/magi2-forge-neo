@@ -1430,10 +1430,11 @@ class StreamingMagi2Wrapper:
         return max(0, self.vram_cache_bytes - self._dense_total - self._more_slots() * self._head_bytes())
 
     def _head_bytes(self) -> int:
-        first = next((i for i, layer in enumerate(self.model.block.layers) if hasattr(layer.mlp, "moe_mlp")), None)
-        if first is None:
+        layers = [i for i, layer in enumerate(self.model.block.layers) if hasattr(layer.mlp, "moe_mlp")]
+        if not layers:
             return 0
-        return sum(torch.Size(shape).numel() * torch.empty(0, dtype=dtype).element_size() for _, shape, dtype in self._describe_head((first, 0)))
+        largest = max(layers, key=lambda i: self.model.block.layers[i].mlp.moe_mlp.num_experts)
+        return sum(torch.Size(shape).numel() * torch.empty(0, dtype=dtype).element_size() for _, shape, dtype in self._describe_head((largest, 0)))
 
     def _more_slots(self) -> int:
         """Heads that may wait on the card beyond the usual few. With a whole layer waiting, the copies go on during
@@ -1984,6 +1985,7 @@ class StreamingMagi2Wrapper:
         ):
             return
 
+        num_experts = self.model.block.layers[next_idx].mlp.moe_mlp.num_experts
         self._next_head0_idx = next_idx
         self._next_head0_range = (0, num_experts)
 

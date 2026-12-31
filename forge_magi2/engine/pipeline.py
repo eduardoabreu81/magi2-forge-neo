@@ -1116,6 +1116,7 @@ def sample_latents(
     ``vae_path``: the Wan 2.2 VAE that enlarges the video after these steps."""
     code_dir: Path = model_bundle["code_dir"]
     ensure_magi2_imports(code_dir)
+    from .. import experts
     from .native.config import load_config
     from .native.transformer import Magi2Transformer
     from .native.sequence import References, Sequence
@@ -1202,6 +1203,7 @@ def sample_latents(
 
     with torch.device("meta"):
         model = Magi2Transformer(cfg.arch_config)
+    experts.fit(model, model_path)
     model.reset_buffers()
 
     total_layers = len(model.block.layers)
